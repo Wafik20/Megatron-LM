@@ -29,53 +29,58 @@ Reconfiguration sequence between phases:
 """
 
 import argparse
+import copy
 import gc
+import hashlib
 import json
 import os
+import random
+import resource
+import socket
 import sys
+import threading
 import time
+import uuid
+from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from gpt_builders import gpt_builder
 from model_provider import model_provider
 
-
 # ═══════════════════════════════════════════════════════════════
 # Schedule
 # ═══════════════════════════════════════════════════════════════
 
 def load_and_validate_schedule(path, n_gpus, num_layers, num_attention_heads):
-    with open(path) as f:
-        raw = json.load(f)
-
+    with open(path) as stream:
+        raw = json.load(stream)
+    if not raw or raw[0]["start_step"] != 0:
+        raise ValueError("Schedule must start at step zero")
     phases = []
     for i, entry in enumerate(raw):
-        tp, pp = entry["tp"], entry["pp"]
-        dp = n_gpus // (tp * pp)
-        assert n_gpus % (tp * pp) == 0, \
-            f"Phase {i+1}: TP={tp}*PP={pp} doesn't divide N={n_gpus}"
-        assert num_layers % pp == 0, \
-            f"Phase {i+1}: {num_layers} layers not divisible by PP={pp}"
-        assert num_attention_heads % tp == 0, \
-            f"Phase {i+1}: {num_attention_heads} heads not divisible by TP={tp}"
-
-        phases.append({
-            "phase": entry.get("phase", i + 1),
-            "start_step": entry["start_step"],
-            "end_step": entry["end_step"],
-            "tp": tp, "pp": pp, "dp": dp,
-        })
-
-    for i in range(1, len(phases)):
-        assert phases[i]["start_step"] == phases[i-1]["end_step"], \
-            f"Gap between phase {phases[i-1]['phase']} and {phases[i]['phase']}"
-
+        phase = dict(entry)
+        tp, pp = phase["tp"], phase["pp"]
+        if (not isinstance(tp, int) or not isinstance(pp, int) or min(tp, pp) < 1
+                or n_gpus % (tp * pp) or num_layers % pp or num_attention_heads % tp):
+            raise ValueError(f"Invalid phase topology: {phase}")
+        if phase["end_step"] < phase["start_step"]:
+            raise ValueError("Phase ends before it starts")
+        if i and phase["start_step"] != phases[-1]["end_step"]:
+            raise ValueError("Non-contiguous phase schedule")
+        phase.update(phase=phase.get("phase", i + 1), dp=n_gpus // (tp * pp))
+        phases.append(phase)
     return phases
 
+
+# ═══════════════════════════════════════════════════════════════
+# Microbatch calculator reset
+# ═══════════════════════════════════════════════════════════════
 
 def schedule_needs_reshard(path):
     """
@@ -113,10 +118,6 @@ def default_node_local_ckpt_dir():
     suffix = f"elastic_training_{job_id}" if job_id else "elastic_training"
     return os.path.join(scratch_base, suffix, 'elastic_ckpt')
 
-
-# ═══════════════════════════════════════════════════════════════
-# NCCL Group Cleanup
-# ═══════════════════════════════════════════════════════════════
 
 def destroy_model_parallel_with_nccl_cleanup():
     """
@@ -185,9 +186,20 @@ def destroy_model_parallel_with_nccl_cleanup():
         print(f"  [cleanup] Destroyed {destroyed} NCCL process groups")
 
 
-# ═══════════════════════════════════════════════════════════════
-# Microbatch calculator reset
-# ═══════════════════════════════════════════════════════════════
+def free_model_memory(model, optimizer, opt_param_scheduler):
+    del model
+    del optimizer
+    del opt_param_scheduler
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+
+    if dist.get_rank() == 0:
+        alloc = torch.cuda.memory_allocated() / 1e9
+        reserved = torch.cuda.memory_reserved() / 1e9
+        print(f"  [memory] After cleanup: allocated={alloc:.2f}GB, reserved={reserved:.2f}GB")
+
 
 def reconfigure_microbatches_for_phase(args, rank):
     """
@@ -229,6 +241,40 @@ def reconfigure_microbatches_for_phase(args, rank):
 # Mock Data + Forward Step (matching pretrain_gpt.py signatures)
 # ═══════════════════════════════════════════════════════════════
 
+def deterministic_sample_ids(consumed, dp_rank, dp_size, mbs, microbatch):
+    """Native single-sampler order, independent of the target DP/MBS split."""
+    start = consumed + microbatch * dp_size * mbs + dp_rank * mbs
+    return list(range(start, start + mbs))
+
+
+def fixture_data_iterator():
+    from megatron.core import parallel_state as mpu
+    from megatron.training import get_args
+    args = get_args()
+    consumed, microbatch = None, 0
+    while True:
+        if consumed != args.consumed_train_samples:
+            consumed, microbatch = args.consumed_train_samples, 0
+        yield deterministic_sample_ids(consumed, mpu.get_data_parallel_rank(),
+                                       mpu.get_data_parallel_world_size(),
+                                       args.micro_batch_size, microbatch)
+        microbatch += 1
+
+
+def fixture_get_batch(data_iterator, vp_stage: Optional[int] = None):
+    from megatron.training import get_args
+    args = get_args()
+    ids = next(data_iterator)
+    # Closed-form fixture data consumes no model RNG and is keyed by sample identity.
+    samples = torch.tensor(ids, device=torch.cuda.current_device(), dtype=torch.long)[:, None]
+    positions = torch.arange(args.seq_length + 1, device=samples.device)[None, :]
+    data = (samples * 104729 + positions * 15485863 +
+            int(args.seed)) % args.padded_vocab_size
+    tokens, labels = data[:, :-1].contiguous(), data[:, 1:].contiguous()
+    return (tokens, labels, torch.ones_like(tokens, dtype=torch.float), None,
+            positions[:, :-1].expand_as(tokens).contiguous(), None)
+
+
 def get_batch(data_iterator, vp_stage: Optional[int] = None):
     """Generate a mock training batch."""
     from megatron.training import get_args
@@ -250,6 +296,32 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None):
     return tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params
 
 
+def infinite_data_iterator():
+    while True:
+        yield None
+
+
+def fixture_forward_step(data_iterator, model, return_schedule_plan: bool = False):
+    """Forward step matching pretrain_gpt.py signature."""
+    from megatron.core.utils import get_attr_wrapped_model
+    from megatron.training import get_timers
+    timers = get_timers()
+
+    timers('batch-generator', log_level=2).start()
+    vp_stage = get_attr_wrapped_model(model, "vp_stage")
+    tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = fixture_get_batch(
+        data_iterator, vp_stage
+    )
+    timers('batch-generator').stop()
+
+    output_tensor = model(
+        tokens, position_ids, attention_mask, labels=labels,
+        loss_mask=loss_mask, packed_seq_params=packed_seq_params
+    )
+
+    return output_tensor, partial(loss_func, loss_mask, model=model)
+
+
 def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None):
     """Loss function matching pretrain_gpt.py: returns (loss, num_tokens, report)."""
     losses = output_tensor.view(-1).float()
@@ -264,8 +336,8 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None):
 
 def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     """Forward step matching pretrain_gpt.py signature."""
-    from megatron.training import get_timers
     from megatron.core.utils import get_attr_wrapped_model
+    from megatron.training import get_timers
     timers = get_timers()
 
     timers('batch-generator', log_level=2).start()
@@ -281,11 +353,6 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     )
 
     return output_tensor, partial(loss_func, loss_mask, model=model)
-
-
-def infinite_data_iterator():
-    while True:
-        yield None
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -331,8 +398,8 @@ def verify_parallel_state(model, expected_tp, expected_pp, expected_dp, rank):
     """
     Print what Megatron ACTUALLY built vs what the schedule asked for.
     """
-    from megatron.core import parallel_state as mpu
     from megatron.core import num_microbatches_calculator as mbc
+    from megatron.core import parallel_state as mpu
 
     actual_tp = mpu.get_tensor_model_parallel_world_size()
     actual_pp = mpu.get_pipeline_model_parallel_world_size()
@@ -415,351 +482,583 @@ def verify_parallel_state(model, expected_tp, expected_pp, expected_dp, rank):
 # Args Helpers
 # ═══════════════════════════════════════════════════════════════
 
-def update_args_for_phase(args, phase, ckpt_dir, is_first_phase):
-    args.tensor_model_parallel_size = phase['tp']
-    args.pipeline_model_parallel_size = phase['pp']
-    args.save = ckpt_dir
-    args.save_interval = 999999
-
-    if is_first_phase:
-        args.load = None
-        args.iteration = 0
-        args.consumed_train_samples = 0
-    else:
-        args.load = ckpt_dir
-
-
-def free_model_memory(model, optimizer, opt_param_scheduler):
-    del model
-    del optimizer
-    del opt_param_scheduler
-
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
-
-    if dist.get_rank() == 0:
-        alloc = torch.cuda.memory_allocated() / 1e9
-        reserved = torch.cuda.memory_reserved() / 1e9
-        print(f"  [memory] After cleanup: allocated={alloc:.2f}GB, reserved={reserved:.2f}GB")
-
-
-# ═══════════════════════════════════════════════════════════════
-# Main
-# ═══════════════════════════════════════════════════════════════
-
-def main():
-    # ── 1. Extract elastic args before Megatron sees sys.argv ─────
-    elastic_parser = argparse.ArgumentParser(add_help=False)
-    elastic_parser.add_argument('--elastic-schedule', required=True,
-                                help='Path to schedule JSON')
-    elastic_parser.add_argument('--elastic-work-dir',
-                                default='/tmp/elastic_training',
-                                help='Directory for durable result JSON files')
-    elastic_parser.add_argument('--elastic-ckpt-dir',
-                                default=None,
-                                help='Directory for temporary reshard checkpoints '
-                                     '(default: node-local scratch)')
-    elastic_args, megatron_argv = elastic_parser.parse_known_args()
-
-    ckpt_dir = elastic_args.elastic_ckpt_dir or default_node_local_ckpt_dir()
-
-    # Only request fully-reshardable optimizer checkpoints when the schedule
-    # actually changes (TP, PP) between phases. Reshardable saves require an
-    # allgather of the full optimizer state onto each rank (~10 GB for
-    # LLaMA-3B), which can OOM on tight-memory configs (e.g. DP=4 on 46 GB
-    # L40 with a large model, where training state alone is ~36 GB). We only
-    # pay that cost when we're actually going to reshard.
-    #
-    # torchrun exports RANK; use it here because dist isn't initialized yet.
-    _launch_rank = int(os.environ.get("RANK", "0"))
-    needs_reshard = schedule_needs_reshard(elastic_args.elastic_schedule)
-
-    extra_megatron = [
-        '--ckpt-format', 'torch_dist',
-        '--use-distributed-optimizer',
-        '--auto-detect-ckpt-format',
-        '--override-opt_param-scheduler',
-        '--save', ckpt_dir,
-        '--save-interval', '999999',
-    ]
-    if needs_reshard:
-        extra_megatron.append('--dist-ckpt-optim-fully-reshardable')
-        if _launch_rank == 0:
-            print("[elastic] schedule has reshards between phases; "
-                  "using fully-reshardable optimizer checkpoints",
-                  flush=True)
-    else:
-        if _launch_rank == 0:
-            print("[elastic] schedule is single-config (no reshards); "
-                  "using standard optimizer checkpoints "
-                  "(~10 GB saved during checkpoint save)",
-                  flush=True)
-
-    sys.argv = [sys.argv[0]] + megatron_argv + extra_megatron
-
-    # ── 2. Initialize Megatron (one-time cost) ────────────────────
-    from megatron.training.initialize import initialize_megatron
-    from megatron.training.training import setup_model_and_optimizer, train_step
-    from megatron.training.checkpointing import save_checkpoint
-    from megatron.training import get_args, get_timers
-    from megatron.training.arguments import core_transformer_config_from_args
-    from megatron.core import parallel_state as mpu
-    from megatron.core.enums import ModelType
-    from megatron.core.pipeline_parallel import get_forward_backward_func
-    from megatron.core.rerun_state_machine import RerunDataIterator
-
-    model_provider_func = partial(model_provider, gpt_builder)
-
-    t_init_start = time.perf_counter()
-    initialize_megatron(allow_no_cuda=False)
-    t_init = time.perf_counter() - t_init_start
-
-    args = get_args()
-    rank = dist.get_rank()
-    n_gpus = dist.get_world_size()
-
-    # ── 3. Load and validate schedule ─────────────────────────────
-    schedule = load_and_validate_schedule(
-        elastic_args.elastic_schedule, n_gpus,
-        args.num_layers, args.num_attention_heads,
+def update_args_for_phase(args, phase, ckpt_dir, is_first_phase=False):
+    from megatron.core.model_parallel_config import resolve_tensor_parallel_weight_shards
+    from megatron.core.tensor_parallel.gtp_parallel_layout import (
+        resolve_tensor_parallel_sequence_shards,
     )
 
-    assert schedule[0]['tp'] == args.tensor_model_parallel_size, \
-        f"First phase TP={schedule[0]['tp']} != Megatron TP={args.tensor_model_parallel_size}"
-    assert schedule[0]['pp'] == args.pipeline_model_parallel_size, \
-        f"First phase PP={schedule[0]['pp']} != Megatron PP={args.pipeline_model_parallel_size}"
+    tp, pp = phase['tp'], phase['pp']
+    args.tensor_model_parallel_size, args.pipeline_model_parallel_size = tp, pp
+    args.tensor_parallel_num_weight_shards, args.gtp_weight_remat_size = (
+        resolve_tensor_parallel_weight_shards(tp, None, 1))
+    args.tensor_parallel_num_sequence_shards, args.gtp_remat_num_sequence_shards = (
+        resolve_tensor_parallel_sequence_shards(tp, None, 1, args.sequence_parallel))
+    args.expert_tensor_parallel_size = tp
+    args.expert_tensor_parallel_num_weight_shards, args.expert_gtp_weight_remat_size = (
+        resolve_tensor_parallel_weight_shards(tp, None, 1))
+    args.transformer_pipeline_model_parallel_size = pp
+    args.data_parallel_size = args.world_size // (tp * pp)
+    args.batch_parallel_size = args.data_parallel_size
+    args.micro_batch_size = phase.get('micro_batch_size', args.micro_batch_size)
+    args.use_tp_pp_dp_mapping = phase['order'] == 'tp-cp-ep-pp-dp'
+    args.load = None if is_first_phase else ckpt_dir
+    # Refresh adapters, not the one-shot services or mutable train state.
+    from megatron.training.argument_utils import pretrain_cfg_container_from_args
+    from megatron.training.global_vars import get_run_config, is_run_config_initialized
+    if is_run_config_initialized():
+        fresh = pretrain_cfg_container_from_args(args)
+        current = get_run_config()
+        for name in ('train', 'dist', 'ddp', 'optimizer', 'checkpoint'):
+            if hasattr(current, name):
+                setattr(current, name, getattr(fresh, name))
 
-    if rank == 0:
-        print("\n" + "=" * 70)
-        print("  ELASTIC 3D PARALLELISM - IN-PROCESS RECONFIGURATION")
-        print("=" * 70)
-        print(f"  GPUs:           {n_gpus}")
-        print(f"  Phases:         {len(schedule)}")
-        print(f"  Total steps:    {schedule[0]['start_step']} -> {schedule[-1]['end_step']}")
-        print(f"  Megatron init:  {t_init:.1f}s (one-time cost)")
-        print(f"  Checkpoint dir: {ckpt_dir}")
-        print(f"  Reshardable:    {needs_reshard}")
-        print()
-        for p in schedule:
-            print(f"  Phase {p['phase']}: steps {p['start_step']:>5}->{p['end_step']:<5} "
-                  f"  DP={p['dp']} TP={p['tp']} PP={p['pp']}")
-        print("=" * 70 + "\n", flush=True)
 
-    # ── 4. Run phases ─────────────────────────────────────────────
-    phase_results = []
-    data_iter = RerunDataIterator(iter(infinite_data_iterator()))
+def validate_scope(args):
+    """Fail closed for the dense local-layer BF16 validation fixture."""
+    forbidden = ('no_save_optim', 'no_load_optim', 'no_save_rng', 'no_load_rng',
+                 'finetune', 'async_save', 'override_opt_param_scheduler',
+                 'use_checkpoint_args', 'use_tp_pp_dp_mapping_from_checkpoint',
+                 'overlap_grad_reduce', 'overlap_param_gather', 'tp_comm_overlap',
+                 'use_precision_aware_optimizer', 'optimizer_cpu_offload',
+                 'use_torch_fsdp2', 'use_megatron_fsdp', 'fp16', 'fp8', 'fp4',
+                 'enable_cuda_graph', 'external_cuda_graph', 'moe_use_upcycling',
+                 'skip_train', 'use_legacy_models', 'use_dist_ckpt_deprecated')
+    bad = [name for name in forbidden if getattr(args, name, False)]
+    for name in ('context_parallel_size', 'expert_model_parallel_size',
+                 'gtp_weight_remat_size', 'gtp_remat_num_sequence_shards',
+                 'expert_gtp_weight_remat_size', 'num_distributed_optimizer_instances'):
+        if getattr(args, name, 1) != 1:
+            bad.append(name)
+    for name in ('num_experts', 'virtual_pipeline_model_parallel_size',
+                 'step_batch_size_schedule', 'rampup_batch_size', 'pretrained_checkpoint',
+                 'recompute_granularity', 'cuda_graph_impl', 'ckpt_convert_format'):
+        value = getattr(args, name, None)
+        if value not in (None, False, 'none'):
+            bad.append(name)
+    if not args.bf16 or not args.use_distributed_optimizer or args.optimizer != 'adam':
+        bad.append('requires BF16 distributed AdamW')
+    if args.ckpt_format != 'torch_dist' or args.transformer_impl != 'local':
+        bad.append('requires torch_dist and local transformer implementation')
+    if str(getattr(args, 'rerun_mode', 'disabled')).lower() not in ('disabled', 'rerunmode.disabled'):
+        bad.append('rerun_mode')
+    if bad:
+        raise ValueError('Unsupported disk-switch validation controls: ' + ', '.join(bad))
 
-    for phase_idx, phase in enumerate(schedule):
-        tp, pp, dp = phase['tp'], phase['pp'], phase['dp']
-        is_first = (phase_idx == 0)
 
-        if rank == 0:
-            print(f"\n{'=' * 70}")
-            print(f"  PHASE {phase['phase']}: steps {phase['start_step']}->{phase['end_step']}  "
-                  f"(DP={dp}, TP={tp}, PP={pp})")
-            print(f"{'=' * 70}", flush=True)
+def normalize_phase(args, phase):
+    target = dict(phase)
+    target.setdefault('order', 'tp-cp-ep-pp-dp' if args.use_tp_pp_dp_mapping else 'tp-cp-ep-dp-pp')
+    target.setdefault('micro_batch_size', args.micro_batch_size)
+    tp, pp, mbs = target['tp'], target['pp'], target['micro_batch_size']
+    if min(tp, pp, mbs) < 1 or args.world_size % (tp * pp):
+        raise ValueError('Invalid target topology/batch')
+    target['dp'] = args.world_size // (tp * pp)
+    if (args.num_layers % pp or args.num_attention_heads % tp
+            or args.global_batch_size % (mbs * target['dp'])):
+        raise ValueError('Target must divide fixed model and global batch')
+    if getattr(args, 'group_query_attention', False) and args.num_query_groups % tp:
+        raise ValueError('Target TP must divide query groups')
+    if sorted(target['order'].split('-')) != ['cp', 'dp', 'ep', 'pp', 'tp']:
+        raise ValueError('Order must be a native TP/CP/EP/DP/PP permutation')
+    return target
 
-        t_reconfig_start = time.perf_counter()
 
-        # ── 4a. Reconfigure parallel state (skip for first phase) ──
-        if not is_first:
-            if rank == 0:
-                print("  [reconfig] Destroying old parallel state...", flush=True)
-            t0 = time.perf_counter()
-            mpu.destroy_model_parallel()
-            if rank == 0:
-                print(f"  [reconfig] destroy_model_parallel: {time.perf_counter()-t0:.2f}s",
-                      flush=True)
+def collective_check(error):
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise RuntimeError('; '.join(f'rank {i}: {e}' for i, e in enumerate(errors) if e))
 
-            update_args_for_phase(args, phase, ckpt_dir, is_first)
 
-            if rank == 0:
-                print(f"  [reconfig] Reinitializing model parallel: TP={tp}, PP={pp}",
-                      flush=True)
-            t0 = time.perf_counter()
+def agree_target(target):
+    targets = [None] * dist.get_world_size()
+    dist.all_gather_object(targets, target)
+    if any(item != target for item in targets):
+        raise ValueError('Ranks disagree on target phase')
 
-            dist.barrier()
-            mpu.initialize_model_parallel(
-                tensor_model_parallel_size=tp,
-                pipeline_model_parallel_size=pp,
-            )
-            if rank == 0:
-                print(f"  [reconfig] initialize_model_parallel: {time.perf_counter()-t0:.2f}s",
-                      flush=True)
 
-            # CRITICAL: refresh the microbatch calculator for the new DP size.
-            # Without this, phase 2 keeps phase 1's num_microbatches and
-            # silently under-fills the pipeline.
-            reconfigure_microbatches_for_phase(args, rank)
-        else:
-            update_args_for_phase(args, phase, ckpt_dir, is_first)
+def validate_optimizer_state(optimizer):
+    """Require learned ordinary FP32 Adam state for every owned native shard."""
+    error = None
+    try:
+        optimizers = getattr(optimizer, 'chained_optimizers', [optimizer])
+        for wrapper in optimizers:
+            if wrapper.is_stub_optimizer:
+                continue
+            inner = wrapper.optimizer
+            for group in inner.param_groups:
+                for param in group['params']:
+                    if not param.numel():
+                        continue
+                    state = inner.state.get(param, {})
+                    for key in ('exp_avg', 'exp_avg_sq'):
+                        value = state.get(key)
+                        if value is None or value.shape != param.shape or value.dtype != torch.float32:
+                            raise ValueError('unsupported-state: lazy/partial Adam moments on owned shard')
+                    step = state.get('step', group.get('step'))
+                    if torch.is_tensor(step):
+                        step = step.item()
+                    if step is None or step < 1 or int(step) != step:
+                        raise ValueError('unsupported-state: missing/invalid native Adam step')
+                    if param.dtype != torch.float32:
+                        raise ValueError('unsupported-state: master must be FP32')
+    except Exception as exc:
+        error = str(exc)
+    collective_check(error)
 
-        # ── 4b. Build model + optimizer ───────────────────────────
-        if rank == 0:
-            print("  [build] Constructing model and optimizer...", flush=True)
-        t0 = time.perf_counter()
 
-        model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            model_provider_func, ModelType.encoder_or_decoder
-        )
-        t_build = time.perf_counter() - t0
+@dataclass
+class Runtime:
+    model: object
+    optimizer: object
+    scheduler: object
+    config: object
+    forward_backward_func: object
+    pg_collection: object
+    p2p_communicator: object
+    data_iterator: object
 
-        iteration = getattr(args, 'iteration', 0)
 
-        if rank == 0:
-            print(f"  [build] Model + optimizer + checkpoint: {t_build:.2f}s")
-            print(f"  [build] Resuming from iteration: {iteration}")
-            alloc = torch.cuda.memory_allocated() / 1e9
-            print(f"  [build] GPU memory allocated: {alloc:.2f}GB", flush=True)
+def build_runtime(args, checkpointing_context=None):
+    from megatron.core.distributed import finalize_model_grads
+    from megatron.core.enums import ModelType
+    from megatron.core.pipeline_parallel import get_forward_backward_func
+    from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.rerun_state_machine import RerunDataIterator
+    from megatron.core.utils import get_model_config
+    from megatron.training import get_timers
+    from megatron.training.training import setup_model_and_optimizer
 
-        # Verify the parallel state + microbatch count actually match the schedule
-        verify_parallel_state(model, expected_tp=tp, expected_pp=pp,
-                              expected_dp=dp, rank=rank)
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    model, optimizer, scheduler = setup_model_and_optimizer(
+        model_type=ModelType.encoder_or_decoder,
+        model_provider_func=partial(model_provider, gpt_builder),
+        checkpointing_context=checkpointing_context, pg_collection=groups)
+    sync_train_state(args)
+    config = get_model_config(model[0])
+    config.grad_scale_func = optimizer.scale_loss
+    config.timers = get_timers()
+    if config.finalize_model_grads_func is None:
+        config.finalize_model_grads_func = finalize_model_grads
+    return Runtime(model, optimizer, scheduler, config, get_forward_backward_func(),
+                   groups, P2PCommunicator(groups.pp, config),
+                   RerunDataIterator(iter(fixture_data_iterator())))
 
-        t_reconfig = time.perf_counter() - t_reconfig_start
 
-        forward_backward_func = get_forward_backward_func()
+def release_runtime(runtime):
+    """Mutate the single owner; the phase runner must have returned already."""
+    if runtime.config is not None:
+        for field in ('grad_scale_func', 'finalize_model_grads_func', 'no_sync_func',
+                      'grad_sync_func', 'param_sync_func', 'timers'):
+            setattr(runtime.config, field, None)
+    for name in runtime.__dataclass_fields__:
+        setattr(runtime, name, None)
+    from megatron.core import parallel_state as mpu
+    mpu.destroy_global_memory_buffer()
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
 
-        # ── 4c. Training loop ─────────────────────────────────────
-        config = core_transformer_config_from_args(args)
-        num_steps = phase['end_step'] - iteration
-        if rank == 0:
-            print(f"\n  [train] Training {num_steps} steps "
-                  f"(iter {iteration}->{phase['end_step']})...", flush=True)
 
-        t_train_start = time.perf_counter()
-        t_log_window = t_train_start
-        losses_this_phase = []
-        log_interval = args.log_interval
+def observed_layout(phase):
+    from megatron.core import parallel_state as mpu
+    local = {name: dist.get_process_group_ranks(group) for name, group in (
+        ('tp', mpu.get_tensor_model_parallel_group()),
+        ('pp', mpu.get_pipeline_model_parallel_group()),
+        ('dp', mpu.get_data_parallel_group()))}
+    membership = [None] * dist.get_world_size()
+    dist.all_gather_object(membership, local)
+    for item in membership:
+        for name in ('tp', 'pp', 'dp'):
+            if len(item[name]) != phase[name]:
+                raise RuntimeError('Observed target group size mismatch')
+    # Validate rank ordering, not just group cardinality.
+    generator = mpu.RankGenerator(tp=phase['tp'], ep=1, dp=phase['dp'],
+                                 pp=phase['pp'], cp=1, order=phase['order'])
+    for name in ('tp', 'pp', 'dp'):
+        expected = generator.get_ranks(name)
+        for rank, item in enumerate(membership):
+            if item[name] != next(group for group in expected if rank in group):
+                raise RuntimeError('Observed target ordered membership mismatch')
+    return {key: phase[key] for key in ('tp', 'pp', 'dp', 'order')} | {'memberships': membership}
 
-        for step_i in range(num_steps):
-            loss_dict, skipped_iter, should_checkpoint, should_exit, exit_code, grad_norm, num_zeros, max_attn_logit = train_step(
-                forward_step, data_iter, model, optimizer, opt_param_scheduler,
-                config, forward_backward_func
-            )
-            iteration += 1
 
-            lm_loss = get_loss_for_logging(loss_dict)
-            losses_this_phase.append(lm_loss)
+def make_boundary_record(args, source_layout, switch_serial, counters, rng_activation_serial):
+    return copy.deepcopy(dict(
+        schema_version=1, switch_serial=switch_serial, iteration=args.iteration,
+        consumed_train_samples=args.consumed_train_samples,
+        consumed_valid_samples=args.consumed_valid_samples, **counters,
+        seed=args.seed, data_seed=args.seed, rng_activation_serial=rng_activation_serial,
+        source_layout=source_layout, global_batch_size=args.global_batch_size,
+        seq_length=args.seq_length))
 
-            if rank == 0 and iteration % log_interval == 0:
-                t_now = time.perf_counter()
-                iter_ms = (t_now - t_log_window) * 1000.0 / log_interval
-                t_log_window = t_now
 
-                avg_recent = sum(losses_this_phase[-log_interval:]) / \
-                             min(log_interval, len(losses_this_phase))
-                gn = grad_norm if grad_norm is not None else 0.0
-                skip = " [SKIPPED]" if skipped_iter else ""
-                print(f"    iter {iteration:>6}/{phase['end_step']} | "
-                      f"loss: {avg_recent:.4f} | grad_norm: {gn:.4f} | "
-                      f"{iter_ms:5.0f}ms/it{skip}",
-                      flush=True)
+def capture_rng():
+    from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+    return copy.deepcopy((random.getstate(), np.random.get_state(), torch.get_rng_state(),
+                          torch.cuda.get_rng_state(), get_cuda_rng_tracker().get_states()))
 
-        t_train = time.perf_counter() - t_train_start
-        avg_iter_ms = (t_train / max(num_steps, 1)) * 1000
 
-        final_loss = losses_this_phase[-1] if losses_this_phase else None
-        if rank == 0:
-            print(f"\n  [train] Done. {num_steps} steps in {t_train:.1f}s "
-                  f"({avg_iter_ms:.0f}ms/iter)")
-            if final_loss:
-                print(f"  [train] Final loss: {final_loss:.4f}", flush=True)
+def activate_rng(args, captured, changed, serial, memberships):
+    from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+    from megatron.training.initialize import _set_random_seed
+    if not changed:
+        py, numpy, cpu, cuda, tracker = captured
+        random.setstate(py)
+        np.random.set_state(numpy)
+        torch.set_rng_state(cpu)
+        torch.cuda.set_rng_state(cuda)
+        get_cuda_rng_tracker().set_states(tracker)
+        return
+    encoded = json.dumps(['scheduled-native-rng-v1', args.seed, args.consumed_train_samples,
+                          serial, memberships], separators=(',', ':')).encode('utf-8')
+    headroom = 100 * (args.world_size - 1) + 10 * (args.world_size - 1) + 2718 + args.world_size - 1
+    if headroom >= 2**32 - 1:
+        raise ValueError('World size exceeds RNG seed range')
+    seed = 1 + int.from_bytes(hashlib.sha256(encoded).digest(), 'big') % (2**32 - 1 - headroom)
+    _set_random_seed(seed, data_parallel_random_init=args.data_parallel_random_init)
 
-        # ── 4d. Save checkpoint ───────────────────────────────────
-        # Skip the save entirely if we don't need to reshard AND this is the
-        # last phase. Saves ~20s + ~10 GB of VRAM headroom. We still save
-        # between phases that reshard, because the next phase has to load.
-        is_last_phase = (phase_idx == len(schedule) - 1)
-        # Skip the final save unconditionally. By definition, no subsequent phase
-        # will load it, so the reshardable allgather burns memory for nothing —
-        # and for tight-memory configs (e.g. DP=4 on LLaMA-3B) that allgather
-        # can OOM. Mid-schedule saves still happen (the reshard depends on them).
-        skip_save = is_last_phase
 
-        if skip_save:
-            if rank == 0:
-                print(f"  [ckpt] Skipping final checkpoint "
-                      f"(single-config run, no reshard needed)", flush=True)
-            t_save = 0.0
-        else:
-            if rank == 0:
-                print(f"  [ckpt] Saving checkpoint at iteration {iteration}...",
-                      flush=True)
-            t0 = time.perf_counter()
-
-            args.save = ckpt_dir
-            save_checkpoint(iteration, model, optimizer, opt_param_scheduler, 0)
-
-            t_save = time.perf_counter() - t0
-            if rank == 0:
-                print(f"  [ckpt] Saved in {t_save:.2f}s", flush=True)
-
-        result = {
-            "phase": phase['phase'],
-            "dp": dp, "tp": tp, "pp": pp,
-            "start_step": phase['start_step'],
-            "end_step": phase['end_step'],
-            "reconfig_s": round(t_reconfig, 2),
-            "train_s": round(t_train, 2),
-            "save_s": round(t_save, 2),
-            "avg_iter_ms": round(avg_iter_ms, 1),
-            "final_loss": round(final_loss, 6) if final_loss is not None else None,
-            "num_steps": num_steps,
-        }
-        phase_results.append(result)
-
-        if phase_idx < len(schedule) - 1:
-            if rank == 0:
-                print(f"  [cleanup] Freeing model memory for next phase...", flush=True)
-            free_model_memory(model, optimizer, opt_param_scheduler)
-        else:
-            del model, optimizer, opt_param_scheduler
-
-    # ── 5. Summary ────────────────────────────────────────────────
-    if rank == 0:
-        total_wall = sum(r['reconfig_s'] + r['train_s'] + r['save_s']
-                         for r in phase_results)
-        total_train = sum(r['train_s'] for r in phase_results)
-        total_reconfig = sum(r['reconfig_s'] for r in phase_results)
-        total_save = sum(r['save_s'] for r in phase_results)
-
-        print(f"\n{'=' * 70}")
-        print("  ELASTIC TRAINING COMPLETE")
-        print(f"{'=' * 70}")
-        print(f"  Megatron init:       {t_init:.1f}s (one-time)")
-        print(f"  Total wall:          {total_wall:.1f}s")
-        print(f"  Total training:      {total_train:.1f}s")
-        print(f"  Total reconfig:      {total_reconfig:.1f}s")
-        print(f"  Total checkpoint:    {total_save:.1f}s")
-        if total_wall > 0:
-            print(f"  Training fraction:   {total_train/total_wall*100:.1f}%")
-
-        print(f"\n  {'Phase':<6} {'Config':<22} {'Reconfig':>9} {'Train':>8} "
-              f"{'Iter':>9} {'Loss':>10}")
-        print("  " + "-" * 67)
-        for r in phase_results:
-            config_str = f"dp{r['dp']}_tp{r['tp']}_pp{r['pp']}"
-            loss_str = f"{r['final_loss']:.4f}" if r['final_loss'] else "N/A"
-            print(f"  {r['phase']:<6} {config_str:<22} {r['reconfig_s']:>8.1f}s "
-                  f"{r['train_s']:>7.1f}s {r['avg_iter_ms']:>7.0f}ms/it {loss_str:>10}")
-
-        results_file = os.path.join(elastic_args.elastic_work_dir, 'elastic_results.json')
-        os.makedirs(elastic_args.elastic_work_dir, exist_ok=True)
-        with open(results_file, 'w') as f:
-            json.dump({
-                'n_gpus': n_gpus,
-                'megatron_init_s': round(t_init, 2),
-                'total_wall_s': round(total_wall, 2),
-                'total_train_s': round(total_train, 2),
-                'total_reconfig_s': round(total_reconfig, 2),
-                'phases': phase_results,
-            }, f, indent=2)
-        print(f"\n  Results: {results_file}")
-        print(f"{'=' * 70}\n", flush=True)
-
+def create_attempt_directory(root):
+    path = [str(Path(root).resolve() / ('attempt_' + uuid.uuid4().hex)) if dist.get_rank() == 0 else None]
+    dist.broadcast_object_list(path, src=0)
+    directory = Path(path[0])
+    error = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f'visibility_rank_{dist.get_rank()}').write_text(str(dist.get_rank()))
+    except OSError as exc:
+        error = str(exc)
+    collective_check(error)
     dist.barrier()
+    try:
+        for rank in range(dist.get_world_size()):
+            if (directory / f'visibility_rank_{rank}').read_text() != str(rank):
+                raise ValueError('Shared checkpoint sentinel mismatch')
+    except (OSError, ValueError) as exc:
+        error = str(exc)
+    collective_check(error)
+    return str(directory)
+
+
+def memory_sample():
+    def read(path):
+        try:
+            return Path(path).read_text().strip()
+        except OSError:
+            return None
+    status = read('/proc/self/status') or ''
+    rss = next((int(line.split()[1]) * 1024 for line in status.splitlines()
+                if line.startswith('VmRSS:')), None)
+    free, total = torch.cuda.mem_get_info()
+    return dict(cuda_allocated=torch.cuda.memory_allocated(), cuda_reserved=torch.cuda.memory_reserved(),
+                device_free=free, device_used=total-free, host_rss=rss,
+                host_high_water_rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                node_meminfo=read('/proc/meminfo'),
+                cgroup={name: read('/sys/fs/cgroup/' + name) for name in
+                        ('memory.current', 'memory.peak', 'memory.max', 'memory.stat')})
+
+
+class SwitchMeasurement:
+    """50 ms RSS samples are observations, not a physical-node peak bound."""
+    def __init__(self):
+        self.stop = threading.Event()
+        self.samples = []
+        self.thread = threading.Thread(target=self._sample, daemon=True)
+        self.thread.start()
+
+    def _sample(self):
+        while not self.stop.is_set():
+            try:
+                status = Path('/proc/self/status').read_text()
+                rss = next(int(line.split()[1]) * 1024 for line in status.splitlines()
+                           if line.startswith('VmRSS:'))
+                self.samples.append([time.perf_counter(), rss])
+            except (OSError, StopIteration):
+                pass
+            self.stop.wait(0.05)
+
+    def finish(self):
+        self.stop.set()
+        self.thread.join()
+        return self.samples
+
+
+def switch_runtime(runtime, args, source, target, attempt_dir, switch_serial, counters,
+                   rng_activation_serial):
+    """Select no-op/MBS-only or the native ownership-changing roundtrip."""
+    validate_scope(args)
+    target = normalize_phase(args, target)
+    agree_target(target)
+    changed = any(source[key] != target[key] for key in ('tp', 'pp', 'order'))
+    if not changed:
+        if source['micro_batch_size'] != target['micro_batch_size']:
+            args.micro_batch_size = target['micro_batch_size']
+            update_args_for_phase(args, target, args.load)
+            reconfigure_microbatches_for_phase(args, dist.get_rank())
+            from megatron.core.rerun_state_machine import RerunDataIterator
+            runtime.data_iterator = RerunDataIterator(iter(fixture_data_iterator()))
+        return runtime, rng_activation_serial, {'kind': 'mbs-only' if source['micro_batch_size'] != target['micro_batch_size'] else 'noop'}
+    return checkpoint_roundtrip(runtime, args, source, target, attempt_dir, switch_serial,
+                                counters, rng_activation_serial)
+
+
+def checkpoint_roundtrip(runtime, args, source, target, attempt_dir, switch_serial, counters,
+                         rng_activation_serial, *, runtime_builder=None,
+                         rng_activation_callback=None):
+    """Native full-state roundtrip, also valid for unchanged ownership.
+
+    Terminal on failure. Call only after the phase runner's frame has returned.
+    """
+    from megatron.core import parallel_state as mpu
+    from megatron.training.checkpointing import get_checkpoint_tracker_filename, save_checkpoint
+
+    validate_scope(args)
+    target = normalize_phase(args, target)
+    agree_target(target)
+    changed = any(source[key] != target[key] for key in ('tp', 'pp', 'order'))
+    dist.barrier()
+    start = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    metrics = dict(stage='quiesce', checkpoint_path=str(Path(attempt_dir) / f'switch_{switch_serial}'),
+                   baseline=memory_sample(), source=observed_layout(source), target=target,
+                   timings={}, sample_interval_seconds=0.05,
+                   cache_conditions='uncontrolled; no page-cache eviction',
+                   optimizer_fully_reshardable=True,
+                   memory_efficient_export=args.distrib_optim_fully_reshardable_mem_efficient)
+    monitor = SwitchMeasurement()
+    # Kept through first resumed step by the driver, never a payload owner.
+    metrics['_monitor'] = monitor
+    checkpoint = metrics['checkpoint_path']
+    saved_save = args.save
+    try:
+        torch.cuda.synchronize()
+        dist.barrier()
+        validate_optimizer_state(runtime.optimizer)
+        captured = capture_rng()
+        record = make_boundary_record(args, metrics['source'], switch_serial, counters, rng_activation_serial)
+        metrics['timings']['quiesce_seconds'] = time.perf_counter() - start
+        metrics['stage'] = 'save'
+        tick = time.perf_counter()
+        error = None
+        if dist.get_rank() == 0:
+            try:
+                Path(checkpoint).mkdir(parents=True, exist_ok=False)
+            except OSError as exc:
+                error = str(exc)
+        collective_check(error)
+        args.save = checkpoint
+        args.dist_ckpt_optim_fully_reshardable = True
+        try:
+            save_checkpoint(args.iteration, runtime.model, runtime.optimizer, runtime.scheduler,
+                            args.num_floating_point_operations_so_far,
+                            checkpointing_context={'elastic_switch_save': copy.deepcopy(record)})
+        except Exception as exc:
+            error = str(exc)
+        collective_check(error)
+        dist.barrier()
+        if not Path(get_checkpoint_tracker_filename(checkpoint)).is_file():
+            error = 'Synchronous save returned without native checkpoint tracker'
+        collective_check(error)
+        metrics['timings']['save_seconds'] = time.perf_counter() - tick
+        metrics['stage'] = 'release'
+        tick = time.perf_counter()
+        release_runtime(runtime)
+        mpu.destroy_model_parallel(destroy_process_groups=True)
+        metrics['timings']['release_seconds'] = time.perf_counter() - tick
+        metrics['stage'] = 'group_rebuild'
+        tick = time.perf_counter()
+        update_args_for_phase(args, target, checkpoint)
+        mpu.initialize_model_parallel(tensor_model_parallel_size=target['tp'],
+                                      pipeline_model_parallel_size=target['pp'],
+                                      order=target['order'],
+                                      distributed_timeout_minutes=args.distributed_timeout_minutes,
+                                      create_gloo_process_groups=args.use_gloo_process_groups)
+        reconfigure_microbatches_for_phase(args, dist.get_rank())
+        metrics['target'] = observed_layout(target)
+        metrics['timings']['group_rebuild_seconds'] = time.perf_counter() - tick
+        metrics['stage'] = 'construction_load'
+        context = {'elastic_switch_expected': copy.deepcopy(record), 'elastic_switch_validated': False,
+                   'elastic_switch_timings': {}}
+        builder = build_runtime if runtime_builder is None else runtime_builder
+        runtime = builder(args, context)
+        metrics['timings'].update(context['elastic_switch_timings'])
+        metrics['stage'] = 'validation'
+        tick = time.perf_counter()
+        collective_check(None if context['elastic_switch_validated'] else 'Native full restore not validated')
+        validate_optimizer_state(runtime.optimizer)
+        metrics['state_checks'] = 'native metadata/progress and initialized owned Adam state passed'
+        del context
+        rng_activation_serial += int(changed)
+        dist.barrier()
+        if rng_activation_callback is None:
+            activate_rng(args, captured, changed, rng_activation_serial, metrics['target']['memberships'])
+            metrics['timings']['ready_seconds'] = time.perf_counter() - start
+            metrics['ready'] = memory_sample()
+            metrics['stage'] = 'ready'
+        else:
+            rng_activation_callback(captured, changed, rng_activation_serial,
+                                    metrics['target']['memberships'])
+            metrics['_transition_start'] = start
+            metrics['timings']['reconstructed_seconds'] = time.perf_counter() - start
+            metrics['stage'] = 'reconstructed'
+        metrics['timings']['validation_seconds'] = time.perf_counter() - tick
+        return runtime, rng_activation_serial, metrics
+    except Exception as exc:
+        metrics['stage_error'] = repr(exc)
+        metrics['rss_samples'] = monitor.finish()
+        metrics.pop('_monitor', None)
+        metrics['final'] = memory_sample()
+        Path(attempt_dir, f'failed_switch_{switch_serial}_rank_{dist.get_rank()}.json').write_text(
+            json.dumps(metrics, indent=2))
+        raise
+    finally:
+        args.save = saved_save
+        from megatron.training.global_vars import get_run_config, is_run_config_initialized
+
+        if is_run_config_initialized():
+            get_run_config().checkpoint.save = saved_save
+
+
+def finish_switch_measurement(metrics, first_step_seconds=None):
+    if '_monitor' not in metrics:
+        return
+    metrics['rss_samples'] = metrics.pop('_monitor').finish()
+    metrics['first_resumed_step_seconds'] = first_step_seconds
+    metrics['final'] = memory_sample()
+    metrics['cuda_peak_allocated'] = torch.cuda.max_memory_allocated()
+    metrics['cuda_peak_reserved'] = torch.cuda.max_memory_reserved()
+    metrics['checkpoint_bytes'] = sum(p.stat().st_size for p in Path(metrics['checkpoint_path']).rglob('*')
+                                      if p.is_file())
+
+
+def sync_train_state(args):
+    from megatron.training.global_vars import get_train_state
+    state = get_train_state()
+    if state is not None:
+        for name in ('iteration', 'consumed_train_samples', 'consumed_valid_samples',
+                     'num_floating_point_operations_so_far'):
+            setattr(state, name, getattr(args, name))
+
+
+def run_phase(runtime, args, phase, counters, pending_measurement=None):
+    """Own training locals only until return; never tears down or switches."""
+    from megatron.training.checkpointing import save_checkpoint
+    from megatron.training.training import num_floating_point_operations, train_step
+    result = {'phase': phase, 'steps': [], 'should_exit': False, 'exit_code': 0}
+    while args.iteration < phase['end_step']:
+        tick = time.perf_counter()
+        (losses, skipped, should_checkpoint, should_exit, exit_code, grad_norm,
+         num_zeros, max_attn_logit, samples) = train_step(
+            fixture_forward_step, runtime.data_iterator, runtime.model, runtime.optimizer,
+            runtime.scheduler, runtime.config, runtime.forward_backward_func,
+            iteration=args.iteration, pg_collection=runtime.pg_collection,
+            p2p_communicator=runtime.p2p_communicator)
+        if should_exit:
+            # Native rerun/exit requests return before a completed step.
+            if should_checkpoint and args.save:
+                save_checkpoint(args.iteration, runtime.model, runtime.optimizer, runtime.scheduler,
+                                args.num_floating_point_operations_so_far)
+            result.update(should_exit=True, exit_code=exit_code)
+            break
+        args.iteration += 1
+        args.consumed_train_samples += samples
+        counters['attempted_steps'] += 1
+        counters['skipped_steps'] += int(skipped)
+        counters['successful_steps'] += 1 - int(skipped)
+        args.num_floating_point_operations_so_far += num_floating_point_operations(args, samples)
+        sync_train_state(args)
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - tick
+        if pending_measurement is not None:
+            finish_switch_measurement(pending_measurement, elapsed)
+            pending_measurement = None
+        result['steps'].append({'iteration': args.iteration, 'seconds': elapsed,
+                                'loss': get_loss_for_logging(losses), 'skipped': int(skipped)})
+        if args.save and (should_checkpoint or (args.save_interval and args.iteration % args.save_interval == 0)):
+            save_checkpoint(args.iteration, runtime.model, runtime.optimizer, runtime.scheduler,
+                            args.num_floating_point_operations_so_far)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--elastic-schedule', required=True)
+    parser.add_argument('--elastic-work-dir', default='/tmp/elastic_training')
+    parser.add_argument('--elastic-ckpt-dir')
+    elastic, native_argv = parser.parse_known_args()
+    raw = json.loads(Path(elastic.elastic_schedule).read_text())
+    if len(raw) > 1 and not elastic.elastic_ckpt_dir:
+        parser.error('--elastic-ckpt-dir is required for multi-phase validation')
+    if not raw:
+        parser.error('empty schedule')
+    # Select the initial phase before native validation materializes derived topology.
+    sys.argv = [sys.argv[0]] + native_argv + [
+        '--tensor-model-parallel-size', str(raw[0]['tp']),
+        '--pipeline-model-parallel-size', str(raw[0]['pp'])]
+    if 'micro_batch_size' in raw[0]:
+        sys.argv += ['--micro-batch-size', str(raw[0]['micro_batch_size'])]
+    from megatron.training.argument_utils import pretrain_cfg_container_from_args
+    from megatron.training.arguments import parse_and_validate_args
+    from megatron.training.checkpointing import save_checkpoint
+    from megatron.training.global_vars import initialize_runtime_services, set_run_config
+    from megatron.training.initialize import initialize_megatron
+    args = parse_and_validate_args()
+    validate_scope(args)
+    if args.load:
+        raise ValueError('This deterministic milestone starts a new attempt; recovery is deferred')
+    schedule = load_and_validate_schedule(elastic.elastic_schedule, args.world_size,
+                                          args.num_layers, args.num_attention_heads)
+    schedule = [normalize_phase(args, phase) for phase in schedule]
+    torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', args.local_rank or 0)))
+    set_run_config(pretrain_cfg_container_from_args(args))
+    initialize_runtime_services(args, training=True)
+    initialize_megatron(allow_no_cuda=False, training=True, model_parallel_order=schedule[0]['order'])
+    attempt = create_attempt_directory(elastic.elastic_ckpt_dir or elastic.elastic_work_dir)
+    update_args_for_phase(args, schedule[0], None, is_first_phase=True)
+    args.iteration = 0
+    counters = dict(attempted_steps=0, successful_steps=0, skipped_steps=0)
+    serial = 0
+    initial = time.perf_counter()
+    runtime = build_runtime(args)
+    observed_layout(schedule[0])
+    initial = time.perf_counter() - initial
+    transitions, results = [], []
+    pending = None
+    for index, phase in enumerate(schedule):
+        if index:
+            if pending is not None:
+                finish_switch_measurement(pending)
+            runtime, serial, pending = switch_runtime(runtime, args, schedule[index-1], phase,
+                                                       attempt, index, counters, serial)
+            transitions.append(pending)
+        result = run_phase(runtime, args, phase, counters, pending)
+        results.append(result)
+        if result['should_exit']:
+            break
+    if pending is not None:
+        finish_switch_measurement(pending)
+    if args.save and not results[-1]['should_exit']:
+        save_checkpoint(args.iteration, runtime.model, runtime.optimizer, runtime.scheduler,
+                        args.num_floating_point_operations_so_far)
+    output = dict(attempt=attempt, initial_build_seconds=initial, counters=counters,
+                  phases=results, transitions=transitions, software=dict(torch=torch.__version__,
+                  cuda=torch.version.cuda, device=torch.cuda.get_device_name(), host=socket.gethostname()),
+                  limits='deterministic fixture only; no indexed-data/carbon/multinode acceptance')
+    work = Path(elastic.elastic_work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    name = Path(attempt).name
+    (work / f'{name}_rank_{dist.get_rank()}.json').write_text(json.dumps(output, indent=2))
+    summaries = [None] * dist.get_world_size()
+    dist.all_gather_object(summaries, output)
+    if dist.get_rank() == 0:
+        (work / f'{name}_summary.json').write_text(json.dumps(summaries, indent=2))
+    dist.barrier()
+    if results[-1]['should_exit']:
+        raise SystemExit(results[-1]['exit_code'])
+
 
 if __name__ == '__main__':
     main()

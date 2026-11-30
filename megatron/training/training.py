@@ -1594,6 +1594,42 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
     return int(total_num_samples)
 
 
+def _refresh_scheduled_model_config(cfg_container, args):
+    """Recreate the native GPT builder config, not a source-bound transformer config."""
+    if cfg_container.model is not None:
+        from megatron.training.argument_utils import gpt_config_from_args
+
+        cfg_container.model = gpt_config_from_args(args)
+
+
+def _build_scheduled_runtime(
+    args, checkpointing_context, *, cfg_container, model_type, model_provider, dataset_provider
+):
+    """Construct one native generation after the source's payload owners are released."""
+    from elastic_pretrain import Runtime
+
+    _refresh_scheduled_model_config(cfg_container, args)
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    model, optimizer, scheduler = setup_model_and_optimizer(
+        model_type,
+        model_provider_func=model_provider,
+        checkpointing_context=checkpointing_context,
+        cfg_container=cfg_container,
+        pg_collection=groups,
+    )
+    state = get_train_state()
+    for name in ('iteration', 'consumed_train_samples', 'consumed_valid_samples',
+                 'skipped_train_samples', 'num_floating_point_operations_so_far'):
+        setattr(state, name, getattr(args, name))
+    config = get_model_config(model[0])
+    iterators = build_train_valid_test_data_iterators(dataset_provider)
+    return Runtime(
+        model, optimizer, scheduler, config,
+        get_forward_backward_func(schedule_pg_collection=groups), groups,
+        P2PCommunicator(groups.pp, config), iterators,
+    )
+
+
 def pretrain(
     cfg_container: PretrainConfigContainer,
     train_valid_test_dataset_provider,
@@ -1610,6 +1646,7 @@ def pretrain(
     pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None,
     skip_model_parallel_init=False,
     callbacks: list[Callback] | CallbackManager | None = None,
+    phase_controller=None,
 ):
     """Main training program.
 
@@ -1660,6 +1697,11 @@ def pretrain(
     cfg_container.validate()
 
     callback_manager = normalize_callbacks(callbacks)
+    if phase_controller is not None:
+        if any(callback_manager.has_callbacks(event) for event in callback_manager.events):
+            raise ValueError('Scheduled training currently requires empty user callbacks')
+        if inprocess_call_wrapper is not None or pg_collection is not None or p2p_communicator is not None:
+            raise ValueError('Scheduled training owns its process groups and does not support restart wrappers')
 
     if inprocess_call_wrapper is not None:
         iteration = inprocess_call_wrapper.iteration
@@ -1688,7 +1730,11 @@ def pretrain(
         seed_tp_group=getattr(pg_collection, "tp", None),
         seed_ep_group=getattr(pg_collection, "ep", None),
         seed_etp_group=getattr(pg_collection, "expt_tp", None),
+        **({'model_parallel_order': phase_controller.initial_order} if phase_controller is not None else {}),
     )
+    if phase_controller is not None:
+        phase_controller.initialize()
+        _refresh_scheduled_model_config(cfg_container, get_args())
 
     timestamp_after_initialize_megatron = time.time()
 
@@ -1734,6 +1780,8 @@ def pretrain(
         micro_batch_size=cfg_container.train.micro_batch_size,
     )
     print_rank_0("Finished training-kernel warmup.")
+    if phase_controller is not None:
+        warmup_tp_group = None
 
     timestamp_after_set_jit_fusion_options = time.time()
 
@@ -2167,22 +2215,65 @@ def pretrain(
         args.curr_iteration = iteration
         if args.do_train and (args.train_iters or 0) > 0:
             try:
-                iteration, num_floating_point_operations_so_far = train(
-                    forward_step_func,
-                    model,
-                    optimizer,
-                    opt_param_scheduler,
-                    train_data_iterator,
-                    valid_data_iterator,
-                    process_non_loss_data_func,
-                    model_cfg,
-                    checkpointing_context,
-                    non_loss_data_func,
-                    inference_model,
-                    p2p_communicator=p2p_communicator,
-                    pg_collection=pg_collection,
-                    callback_manager=callback_manager,
-                )
+                if phase_controller is not None:
+                    from elastic_pretrain import Runtime
+
+                    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+                    p2p_communicator = P2PCommunicator(pg_collection.pp, model_cfg)
+                    phase_runtime = Runtime(
+                        model, optimizer, opt_param_scheduler, model_cfg,
+                        get_forward_backward_func(schedule_pg_collection=pg_collection),
+                        pg_collection, p2p_communicator,
+                        (train_data_iterator, valid_data_iterator, test_data_iterator),
+                    )
+                    runtime_builder = functools.partial(
+                        _build_scheduled_runtime, cfg_container=cfg_container,
+                        model_type=model_type, model_provider=model_provider,
+                        dataset_provider=train_valid_test_dataset_provider,
+                    )
+                    iterator_builder = functools.partial(
+                        build_train_valid_test_data_iterators, train_valid_test_dataset_provider
+                    )
+                while True:
+                    iteration, num_floating_point_operations_so_far = train(
+                        forward_step_func,
+                        model,
+                        optimizer,
+                        opt_param_scheduler,
+                        train_data_iterator,
+                        valid_data_iterator,
+                        process_non_loss_data_func,
+                        model_cfg,
+                        checkpointing_context,
+                        non_loss_data_func,
+                        inference_model,
+                        p2p_communicator=p2p_communicator,
+                        pg_collection=pg_collection,
+                        callback_manager=callback_manager,
+                        **({'phase_controller': phase_controller} if phase_controller is not None else {}),
+                    )
+                    if phase_controller is None or phase_controller.pending_target is None:
+                        break
+                    # The returned train frame is gone. Remove pretrain and callback aliases
+                    # before the sole Runtime owner enters destructive release/rebuild.
+                    model = optimizer = opt_param_scheduler = model_cfg = None
+                    train_data_iterator = valid_data_iterator = test_data_iterator = None
+                    pg_collection = p2p_communicator = checkpointing_context = None
+                    context = callback_manager.callback_context
+                    context.model = context.optimizer = context.scheduler = None
+                    context.loss_dict = context.grad_norm = context.total_loss_dict = None
+                    context.log_fragments = context.timers_to_log = None
+                    phase_runtime = phase_controller.transition(
+                        phase_runtime, runtime_builder=runtime_builder,
+                        iterator_builder=iterator_builder,
+                    )
+                    model, optimizer = phase_runtime.model, phase_runtime.optimizer
+                    opt_param_scheduler, model_cfg = phase_runtime.scheduler, phase_runtime.config
+                    pg_collection = phase_runtime.pg_collection
+                    p2p_communicator = phase_runtime.p2p_communicator
+                    train_data_iterator, valid_data_iterator, test_data_iterator = phase_runtime.data_iterator
+                    checkpointing_context = {}
+                    context.model, context.optimizer, context.scheduler = model, optimizer, opt_param_scheduler
             except Exception:
                 # OTel: an uncaught training exception (a real hardware/CUDA/NCCL
                 # fault, or an injected fault) would skip the _end_otel_job_spans()
@@ -2910,7 +3001,18 @@ def setup_model_and_optimizer(
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
 ):
-    """Setup model and optimizer."""
+    """Setup model and optimizer.
+
+    Optional ``checkpointing_context['elastic_switch_timings']`` is a caller-owned
+    dict receiving wall-clock ``construction_seconds`` (entry to the load branch)
+    and ``load_seconds`` (only the native load call; zero when not loading).
+    These perf-counter timings do not add CUDA synchronization or collectives.
+    """
+    setup_timings = (
+        checkpointing_context.get('elastic_switch_timings')
+        if checkpointing_context is not None else None
+    )
+    setup_started = time.perf_counter() if setup_timings is not None else None
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use cfg_container; remaining settings still use legacy args.
     args = get_args()
@@ -3110,6 +3212,10 @@ def setup_model_and_optimizer(
             optimizer.reload_model_params()
         print_rank_0(f'Upcycled checkpoint saved to {args.save}')
 
+    if setup_timings is not None:
+        setup_timings['construction_seconds'] = time.perf_counter() - setup_started
+        setup_timings['load_seconds'] = 0.0
+
     if (
         args.load is not None or args.pretrained_checkpoint is not None
     ) and not args.moe_use_upcycling:
@@ -3120,6 +3226,7 @@ def setup_model_and_optimizer(
         with _otel_managed_span('load_checkpoint', 'megatron.checkpoint.load', is_goodput_span=True):
 
             ckpt_pgc = getattr(unwrapped_model[0], "pg_collection", None)
+            load_started = time.perf_counter() if setup_timings is not None else None
             args.iteration, args.num_floating_point_operations_so_far = load_checkpoint(
                 model,
                 optimizer,
@@ -3138,6 +3245,8 @@ def setup_model_and_optimizer(
                 expt_dp_group=ckpt_pgc.expt_dp if ckpt_pgc is not None else None,
                 rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
             )
+            if setup_timings is not None:
+                setup_timings['load_seconds'] = time.perf_counter() - load_started
             # Checkpoint loading restores progress; training owns the runtime calculator.
             update_num_microbatches(consumed_samples=args.consumed_train_samples, verbose=True)
         # Barrier + min/max all-reduce right after the load. Unlike the checkpoint
@@ -4649,6 +4758,7 @@ def train(
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None,
     callback_manager: CallbackManager | None = None,
+    phase_controller=None,
 ):
     """Training function: run train_step desired number of times, run validation, checkpoint.
 
@@ -4664,6 +4774,10 @@ def train(
     cfg = get_run_config()
     timers = get_timers()
     train_state = get_train_state()
+    first_phase = phase_controller is None or not phase_controller.started
+    continuation = phase_controller.continuation if phase_controller is not None else {}
+    if phase_controller is not None:
+        continuation.setdefault('initial_flops', args.num_floating_point_operations_so_far)
 
     fault_injector_kwargs = {}
     for f in dataclasses.fields(FaultInjectorConfig):
@@ -4799,7 +4913,8 @@ def train(
             print_rank_0("workload inspector module not found.")
 
     # Write args to tensorboard
-    write_args_to_tensorboard()
+    if first_phase:
+        write_args_to_tensorboard()
 
     # Turn on training mode which enables dropout.
     for model_module in model:
@@ -4820,17 +4935,18 @@ def train(
         rerun_state_machine.current_iteration = iteration
 
     # Track E2E metrics at the start of training.
-    one_logger_utils.on_train_start(
-        iteration=iteration,
-        consumed_train_samples=args.consumed_train_samples,
-        train_samples=args.train_samples,
-        seq_length=args.seq_length,
-        train_iters=args.train_iters,
-        save=args.save,
-        async_save=args.async_save,
-        log_throughput=cfg.logger.log_throughput,
-        num_floating_point_operations_so_far=args.num_floating_point_operations_so_far,
-    )
+    if first_phase:
+        one_logger_utils.on_train_start(
+            iteration=iteration,
+            consumed_train_samples=args.consumed_train_samples,
+            train_samples=args.train_samples,
+            seq_length=args.seq_length,
+            train_iters=args.train_iters,
+            save=args.save,
+            async_save=args.async_save,
+            log_throughput=cfg.logger.log_throughput,
+            num_floating_point_operations_so_far=args.num_floating_point_operations_so_far,
+        )
 
     num_floating_point_operations_so_far = args.num_floating_point_operations_so_far
 
@@ -4865,7 +4981,7 @@ def train(
     if config.finalize_model_grads_func is None:
         config.finalize_model_grads_func = finalize_model_grads
 
-    if cfg.logger.log_energy:
+    if cfg.logger.log_energy and first_phase:
         energy_monitor.setup()
         energy_monitor.resume()
 
@@ -4893,11 +5009,11 @@ def train(
         )
         get_moe_router_tracer().register_hooks(model)
 
-    report_memory_flag = True
+    report_memory_flag = continuation.get('report_memory_flag', True)
     pre_hook_enabled = False
     should_exit = False
     exit_code = 0
-    is_first_iteration = True
+    is_first_iteration = continuation.get('is_first_iteration', True)
 
     if args.manual_gc:
         # Disable the default garbage collector and perform the collection manually.
@@ -4921,11 +5037,11 @@ def train(
             enabled=not args.disable_straggler_on_startup,
             port=args.straggler_ctrlr_port,
         )
-    num_floating_point_operations_since_last_log_event = 0.0
+    num_floating_point_operations_since_last_log_event = continuation.get('flops_since_log', 0.0)
 
     num_microbatches = get_num_microbatches()
-    eval_duration = 0.0
-    eval_iterations = 0
+    eval_duration = continuation.get('eval_duration', 0.0)
+    eval_iterations = continuation.get('eval_iterations', 0)
     # Wrap forward_backward_func for Full iteration CUDA graph
     forward_backward_func = get_forward_backward_func(
         schedule_pg_collection=pg_collection
@@ -4956,7 +5072,10 @@ def train(
     def get_e2e_base_metrics():
         """Get base metrics values for one-logger to calculate E2E tracking metrics."""
         num_floating_point_operations_since_current_train_start = (
-            num_floating_point_operations_so_far - args.num_floating_point_operations_so_far
+            num_floating_point_operations_so_far - (
+                continuation['initial_flops'] if phase_controller is not None
+                else args.num_floating_point_operations_so_far
+            )
         )
         return {
             'iteration': iteration,
@@ -5045,7 +5164,8 @@ def train(
     # emitted as one megatron.train span per interval (see
     # _reroot_otel_interval), not one umbrella. _start_otel_train_span just arms the
     # per-interval counter; the first loop pass opens the first block.
-    _end_otel_startup_span()
+    if first_phase:
+        _end_otel_startup_span()
     _start_otel_train_span()
 
     def _finished_training(iteration):
@@ -5053,11 +5173,32 @@ def train(
             args.train_samples and args.consumed_train_samples >= args.train_samples
         )
 
-    callback_manager.trigger("on_train_start")
+    if first_phase:
+        callback_manager.trigger("on_train_start")
+    if phase_controller is not None:
+        phase_controller.started = True
 
     # Run training iterations till done.
     buffered_rollouts = None
     while not _finished_training(iteration):
+        if phase_controller is not None:
+            # Reapply approved RNG after all generation preparation, even when this
+            # target has already expired and the next action is another handoff.
+            phase_controller.activate_rng()
+            if phase_controller.boundary(iteration, num_floating_point_operations_so_far):
+                args.iteration = args.curr_iteration = iteration
+                args.num_floating_point_operations_so_far = num_floating_point_operations_so_far
+                train_state.iteration = iteration
+                train_state.num_floating_point_operations_so_far = num_floating_point_operations_so_far
+                continuation.update(
+                    report_memory_flag=report_memory_flag,
+                    is_first_iteration=is_first_iteration,
+                    flops_since_log=num_floating_point_operations_since_last_log_event,
+                    eval_duration=eval_duration, eval_iterations=eval_iterations,
+                )
+                timers('interval-time').stop()
+                _end_otel_train_span()
+                return iteration, num_floating_point_operations_so_far
         # At each checkpoint-interval boundary, re-root into a new trace so this
         # pass's iteration + (this interval's) checkpoint/eval/sniff form one compact
         # trace instead of accreting into a run-long one. Must be the first thing in
@@ -5390,6 +5531,10 @@ def train(
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
         train_state.num_floating_point_operations_so_far += num_floating_point_operations_in_batch
+        if phase_controller is not None:
+            args.iteration = iteration
+            args.num_floating_point_operations_so_far = num_floating_point_operations_so_far
+            phase_controller.commit(skipped_iter)
 
         # OTel: super-span over the whole post-step REPORTING block (loss-scale
         # sync, param-norm reduction, throughput/tensorboard/wandb logging). One

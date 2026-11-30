@@ -261,7 +261,9 @@ def _execute_batch(
             staged_view = dst_slice_view
 
         # Fallback: stage into a temporary BF16 buffer (non-contiguous slice).
-        recv_buffer = torch.empty_like(staged_view.contiguous())
+        recv_buffer = torch.empty(
+            staged_view.shape, dtype=staged_view.dtype, device=staged_view.device
+        )
         service.submit_recv(recv_buffer, op.peer_rank, task_id=op.task_id)
         writebacks.append(
             _Writeback(
@@ -306,6 +308,151 @@ def _execute_batch(
             dst_param.quantize_(full_bf16)
     pending_quantized.clear()
     return had_quantized_staging
+
+
+def _window_slice_bounds(tensor: torch.Tensor, slices: tuple) -> tuple:
+    """Validate rectangular, unit-stride slices without PyTorch's silent clipping."""
+    if not isinstance(slices, tuple) or len(slices) != tensor.ndim:
+        raise ValueError("Transfer slice rank must match its binding")
+    bounds = []
+    for size, part in zip(tensor.shape, slices):
+        if not isinstance(part, slice) or part.step not in (None, 1):
+            raise ValueError("Transfer slices must have unit stride")
+        start = 0 if part.start is None else part.start
+        stop = size if part.stop is None else part.stop
+        if type(start) is not int or type(stop) is not int or not 0 <= start < stop <= size:
+            raise ValueError("Transfer slice is empty or out of bounds")
+        bounds.append((start, stop))
+    return tuple(bounds)
+
+
+def transfer_window_scratch_bytes(
+    send_ops: list[TransferOp],
+    recv_ops: list[TransferOp],
+    *,
+    src_bindings: dict[str, torch.Tensor],
+    dst_bindings: dict[str, torch.Tensor],
+) -> int:
+    """Validate a local ordinary-tensor window and return its scratch byte bound.
+
+    Only sliced noncontiguous sends and receives allocate scratch. This sums
+    all such buffers, which can coexist until service completion. No payload
+    allocation occurs here. Coverage and remote dtype/shape agreement belong
+    to the caller's global plan. Different destination aliases with intersecting
+    byte envelopes are conservatively rejected; same-binding rectangles are
+    checked exactly. Input/output storage must be disjoint (out-of-place transfer).
+    """
+    scratch_bytes = 0
+    reads = []
+    writes = []
+    send_signatures = {}
+    for ops, bindings, is_send in ((send_ops, src_bindings, True), (recv_ops, dst_bindings, False)):
+        task_ids = set()
+        for op in ops:
+            if op.is_send != is_send:
+                raise ValueError("Transfer direction does not match its operation list")
+            if type(op.task_id) is not int or op.task_id < 0 or op.task_id in task_ids:
+                raise ValueError(
+                    "Transfer task IDs must be unique nonnegative integers per direction"
+                )
+            task_ids.add(op.task_id)
+            if type(op.peer_rank) is not int or op.peer_rank < 0:
+                raise ValueError("Transfer peer rank must be a nonnegative integer")
+            if op.param_name not in bindings:
+                raise ValueError(f"Missing transfer binding: {op.param_name!r}")
+            tensor = bindings[op.param_name]
+            if (
+                type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+                or tensor.layout != torch.strided
+                or tensor.dtype not in (torch.bfloat16, torch.float32)
+                or tensor.is_quantized
+                or tensor.device.type != "cuda"
+            ):
+                raise ValueError("Transfer bindings must be ordinary CUDA BF16/FP32 tensors")
+            # Reject expanded/overlapping as_strided bindings, but accept ordinary
+            # transposes and strided views with holes without allocating a copy.
+            extent = 1
+            for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
+                if size > 1:
+                    if stride < extent:
+                        raise ValueError("Transfer binding has overlapping storage")
+                    extent += (size - 1) * stride
+            bounds = _window_slice_bounds(tensor, op.my_slice)
+            shape = tuple(stop - start for start, stop in bounds)
+            if not isinstance(op.peer_slice, tuple) or len(op.peer_slice) != len(shape):
+                raise ValueError("Peer slice rank must match transfer shape")
+            for size, part in zip(shape, op.peer_slice):
+                if not isinstance(part, slice) or part.step not in (None, 1):
+                    raise ValueError("Peer slices must have unit stride")
+                start = 0 if part.start is None else part.start
+                if type(start) is not int or start < 0:
+                    raise ValueError("Peer slice start must be nonnegative")
+                if part.stop is not None and (
+                    type(part.stop) is not int or part.stop - start != size
+                ):
+                    raise ValueError("Peer slice shape does not match transfer shape")
+            signature = (shape, tensor.dtype)
+            if is_send:
+                send_signatures[op.task_id] = signature
+            elif op.task_id in send_signatures and send_signatures[op.task_id] != signature:
+                raise ValueError("Local transfer source/destination shape or dtype mismatch")
+            view = tensor[op.my_slice]
+            if not view.is_contiguous():
+                scratch_bytes += view.numel() * view.element_size()
+            storage_key = (tensor.device, tensor.untyped_storage().data_ptr())
+            begin = view.storage_offset() * view.element_size()
+            end = (
+                begin
+                + (1 + sum((size - 1) * stride for size, stride in zip(view.shape, view.stride())))
+                * view.element_size()
+            )
+            record = (storage_key, begin, end, tensor, bounds)
+            if is_send:
+                reads.append(record)
+                continue
+            for key, old_begin, old_end, old_tensor, old_bounds in writes:
+                if key != storage_key or begin >= old_end or old_begin >= end:
+                    continue
+                if tensor is not old_tensor or all(
+                    a < d and c < b for (a, b), (c, d) in zip(bounds, old_bounds)
+                ):
+                    raise ValueError("Overlapping destination writes in transfer window")
+            writes.append(record)
+    for key, begin, end, _tensor, _bounds in reads:
+        if any(key == k and begin < e and b < end for k, b, e, _, _ in writes):
+            raise ValueError("Source and destination transfer storage must be disjoint")
+    return scratch_bytes
+
+
+def execute_transfer_window(
+    send_ops: list[TransferOp],
+    recv_ops: list[TransferOp],
+    *,
+    src_bindings: dict[str, torch.Tensor],
+    dst_bindings: dict[str, torch.Tensor],
+    service: CopyService,
+    max_scratch_bytes: int = 64 * 1024 * 1024,
+) -> int:
+    """Execute one globally ordered BF16/FP32 window with batch-local bindings.
+
+    The caller sets the full service plan once, provides globally consistent
+    windows (including idle ranks), and validates coverage before any mutation.
+    This helper neither resets that plan nor refreshes modules. The return value
+    is the aggregate scratch bound; the provisional default hard cap is 64 MiB.
+    Completion is ordered on the current CUDA stream by the service. The caller
+    must synchronize completion before destructive source-storage retirement.
+    """
+    if not service.supports_multiple_runs_per_plan:
+        raise ValueError("Transfer windows require a multiple-run copy service")
+    if type(max_scratch_bytes) is not int or max_scratch_bytes < 0:
+        raise ValueError("max_scratch_bytes must be a nonnegative integer")
+    scratch_bytes = transfer_window_scratch_bytes(
+        send_ops, recv_ops, src_bindings=src_bindings, dst_bindings=dst_bindings
+    )
+    if scratch_bytes > max_scratch_bytes:
+        raise ValueError(f"Transfer window scratch {scratch_bytes} exceeds cap {max_scratch_bytes}")
+    _execute_batch(send_ops, recv_ops, src_bindings, dst_bindings, service, None, None, None)
+    return scratch_bytes
 
 
 def execute_reshard_plan(

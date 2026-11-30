@@ -2607,8 +2607,12 @@ def get_all_ranks():
     return "_".join(map(lambda x: str(x or 0), ranks))
 
 
-def destroy_model_parallel():
-    """Set the groups to none."""
+def destroy_model_parallel(destroy_process_groups=False):
+    """Reset parallel state, optionally retiring owned subgroups in creation order.
+
+    The caller must quiesce communication before requesting subgroup destruction.
+    WORLD is preserved. The default retains the historical Gloo-only cleanup.
+    """
     # Release the NCCL EP context (if the 'ncclep' flex dispatcher bootstrapped one) before the
     # process group's communicator is torn down. TE registers an atexit ep_finalize that would
     # otherwise run after dist.destroy_process_group() and hit a "corrupted comm object" at exit.
@@ -2619,6 +2623,42 @@ def destroy_model_parallel():
         nccl_ep_finalize()
     except Exception:  # finalize must never block teardown
         pass
+
+    global _global_process_group_list
+    if destroy_process_groups:
+        destroyed_group_ids = set()
+        for group in _global_process_group_list or ():
+            if (
+                group is None
+                or group is torch.distributed.group.WORLD
+                or group == torch.distributed.GroupMember.NON_GROUP_MEMBER
+                or id(group) in destroyed_group_ids
+            ):
+                continue
+            torch.distributed.destroy_process_group(group)
+            destroyed_group_ids.add(id(group))
+
+        # These cached values are not reset by the historical Gloo-only cleanup.
+        global _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
+        _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = None
+        global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+        _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
+        global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
+        _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
+        global _MPU_DATA_PARALLEL_WORLD_SIZE, _MPU_DATA_PARALLEL_RANK
+        _MPU_DATA_PARALLEL_WORLD_SIZE = None
+        _MPU_DATA_PARALLEL_RANK = None
+        global _EMBEDDING_GLOBAL_RANKS, _PIPELINE_GLOBAL_RANKS
+        _EMBEDDING_GLOBAL_RANKS = None
+        _PIPELINE_GLOBAL_RANKS = None
+        global _DATA_PARALLEL_GLOBAL_RANKS, _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP
+        _DATA_PARALLEL_GLOBAL_RANKS = None
+        _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP = None
+        global _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS, _EXPERT_MODEL_PARALLEL_RANKS
+        _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = None
+        _EXPERT_MODEL_PARALLEL_RANKS = None
+        global _MODEL_PARALLEL_GLOBAL_RANKS
+        _MODEL_PARALLEL_GLOBAL_RANKS = None
 
     global _MODEL_PARALLEL_GROUP
     _MODEL_PARALLEL_GROUP = None
@@ -2702,7 +2742,8 @@ def destroy_model_parallel():
 
     global _DATA_PARALLEL_GROUP_GLOO
     if (
-        _DATA_PARALLEL_GROUP_GLOO is not None
+        not destroy_process_groups
+        and _DATA_PARALLEL_GROUP_GLOO is not None
         and torch.distributed.distributed_c10d._world.pg_map.get(_DATA_PARALLEL_GROUP_GLOO, None)
         is not None
     ):
@@ -2711,7 +2752,8 @@ def destroy_model_parallel():
 
     global _DATA_PARALLEL_GROUP_WITH_CP_GLOO
     if (
-        _DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None
+        not destroy_process_groups
+        and _DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None
         and torch.distributed.distributed_c10d._world.pg_map.get(
             _DATA_PARALLEL_GROUP_WITH_CP_GLOO, None
         )
@@ -2765,7 +2807,8 @@ def destroy_model_parallel():
 
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
     if (
-        _EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
+        not destroy_process_groups
+        and _EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
         and torch.distributed.distributed_c10d._world.pg_map.get(
             _EXPERT_DATA_PARALLEL_GROUP_GLOO, None
         )
@@ -2779,7 +2822,8 @@ def destroy_model_parallel():
 
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO
     if (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
+        not destroy_process_groups
+        and _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
         and torch.distributed.distributed_c10d._world.pg_map.get(
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO, None
         )
@@ -2795,7 +2839,6 @@ def destroy_model_parallel():
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 
-    global _global_process_group_list
     _global_process_group_list = None
 
     SymmetricMemoryManager.destroy()

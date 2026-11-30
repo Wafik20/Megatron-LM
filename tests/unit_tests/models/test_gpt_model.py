@@ -21,6 +21,7 @@ from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_spec,
     get_gpt_layer_with_transformer_engine_spec,
     get_mlp_module_spec,
 )
@@ -720,3 +721,55 @@ def test_gpt_builder_forwards_rope_scaling_factor():
         assert (
             call_kwargs.get('rope_scaling_factor') == 32.0
         ), "rope_scaling_factor must be forwarded from args"
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_local_gpt_metadata_only_construction(tied):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            use_cpu_initialization=False,
+            init_model_with_meta_device=True,
+            perform_initialization=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        before = torch.cuda.memory_allocated()
+        with (
+            torch.device("meta"),
+            patch(
+                "torch.distributed.all_reduce",
+                side_effect=AssertionError(
+                    "metadata construction must not initialize tied weights"
+                ),
+            ),
+        ):
+            model = GPTModel(
+                config=config,
+                transformer_layer_spec=get_gpt_layer_local_spec(),
+                vocab_size=128,
+                max_sequence_length=16,
+                position_embedding_type="learned_absolute",
+                share_embeddings_and_output_weights=tied,
+            )
+        assert all(param.is_meta for param in model.parameters())
+        assert all(buffer.is_meta for buffer in model.buffers())
+        for module in model.modules():
+            for value in vars(module).values():
+                if isinstance(value, torch.Tensor):
+                    assert value.is_meta
+        assert torch.cuda.memory_allocated() == before
+        if tied:
+            assert model.output_layer.weight is None
+            assert (
+                model.shared_embedding_or_output_weight() is model.embedding.word_embeddings.weight
+            )
+        else:
+            assert model.output_layer.weight is not model.embedding.word_embeddings.weight
+    finally:
+        Utils.destroy_model_parallel()

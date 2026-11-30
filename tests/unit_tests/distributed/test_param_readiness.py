@@ -39,6 +39,7 @@ class _FakeBucketGroup:
 
 def _fake_ddp(align_param_gather=False, hooks_enabled=True):
     ddp = object.__new__(DistributedDataParallel)
+    ddp._retired = False
     ddp.ddp_config = SimpleNamespace(align_param_gather=align_param_gather)
     ddp.overlap_param_gather_with_optimizer_step = False
     ddp.remove_forward_pre_hook_handles = {object(): object()} if hooks_enabled else {}

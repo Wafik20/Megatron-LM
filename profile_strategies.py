@@ -31,6 +31,9 @@ last config back to the first and time the transition. This gives the
 first config a `reshard_wall_time_s` and adds one more transition
 observation to `average_reshard_wall_time_s`.
 
+For single-case placement sweeps, --profile-no-checkpoints skips both saves
+without changing warmup or measurement steps. No switch cost is measured.
+
 Usage:
     python profile_strategies.py \
         --profile-menu profile_menu.json \
@@ -397,6 +400,8 @@ def main():
     p = argparse.ArgumentParser(add_help=False)
 
     p.add_argument('--profile-menu', required=True)
+    p.add_argument('--profile-no-checkpoints', action='store_true',
+                   help='Single-case placement profiling without checkpoint saves.')
 
     p.add_argument(
         '--warmup-min-seconds',
@@ -433,20 +438,25 @@ def main():
 
     profile_args, megatron_argv = p.parse_known_args()
 
-    work_ckpt = os.path.join(profile_args.elastic_work_dir, 'profile_ckpt')
+    work_ckpt = (None if profile_args.profile_no_checkpoints else
+                 os.path.join(profile_args.elastic_work_dir, 'profile_ckpt'))
 
     sys.argv = [sys.argv[0]] + megatron_argv + [
         '--ckpt-format', 'torch_dist',
         '--use-distributed-optimizer',
         '--auto-detect-ckpt-format',
         '--override-opt_param-scheduler',
-        '--save', work_ckpt,
         '--save-interval', '999999',
         '--dist-ckpt-optim-fully-reshardable',
     ]
 
+    if work_ckpt is not None:
+        sys.argv += ['--save', work_ckpt]
+
     # ── 2. Load menu before Megatron init ───────────────────────
     profile_menu = load_profile_menu(profile_args.profile_menu)
+    if profile_args.profile_no_checkpoints and len(profile_menu) != 1:
+        p.error('--profile-no-checkpoints requires exactly one profile-menu case')
 
     # ── 3. Megatron init ────────────────────────────────────────
     from megatron.training.initialize import initialize_megatron
@@ -712,7 +722,7 @@ def main():
                 print(f"  warmup: {status}", flush=True)
 
             # Warmup save for first config only.
-            if is_first:
+            if is_first and not profile_args.profile_no_checkpoints:
                 if rank == 0:
                     print("  warmup save (discarded, warms dist-ckpt subsystem)...",
                           flush=True)
@@ -780,25 +790,27 @@ def main():
                 else None
             )
 
-            # Save checkpoint so the next config or wraparound can load it.
-            if rank == 0:
-                print("  saving checkpoint for next config...", flush=True)
+            t_save = 0.0
+            if not profile_args.profile_no_checkpoints:
+                # Save checkpoint so the next config or wraparound can load it.
+                if rank == 0:
+                    print("  saving checkpoint for next config...", flush=True)
 
-            t0 = time.perf_counter()
+                t0 = time.perf_counter()
 
-            save_checkpoint(
-                0,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                0,
-            )
+                save_checkpoint(
+                    0,
+                    model,
+                    optimizer,
+                    opt_param_scheduler,
+                    0,
+                )
 
-            t_save = time.perf_counter() - t0
+                t_save = time.perf_counter() - t0
 
-            if rank == 0:
-                print(f"  checkpoint saved: {t_save:.2f}s",
-                      flush=True)
+                if rank == 0:
+                    print(f"  checkpoint saved: {t_save:.2f}s",
+                          flush=True)
 
             # We use measure_end_t instead of after-save time so the next
             # config's full_reshard_s captures save -> reshard -> build.
@@ -979,6 +991,7 @@ def main():
             'measure_seconds': profile_args.measure_seconds,
             'average_reshard_wall_time_s': round(avg_reshard_s, 2),
             'reshard_observations': len(transition_times),
+            'profile_checkpoints_enabled': not profile_args.profile_no_checkpoints,
             'n_unconverged_warmups': n_unconverged,
             'strategies': results,
         }

@@ -12,6 +12,7 @@ import sys
 import threading
 import types
 from argparse import Namespace
+from copy import deepcopy
 from datetime import datetime
 from enum import Enum, auto
 from logging import DEBUG, getLogger
@@ -637,6 +638,57 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
+def _validate_elastic_switch_record(record, expected=None):
+    """Validate the driver's versioned common state without adopting source topology."""
+    required = {
+        'schema_version', 'switch_serial', 'iteration', 'consumed_train_samples',
+        'consumed_valid_samples', 'attempted_steps', 'successful_steps', 'skipped_steps',
+        'seed', 'data_seed', 'rng_activation_serial', 'source_layout',
+        'global_batch_size', 'seq_length',
+    }
+    if not isinstance(record, dict) or not required.issubset(record):
+        raise ValueError('elastic_switch metadata is missing required fields')
+    if type(record['schema_version']) is not int or record['schema_version'] != 1:
+        raise ValueError('unsupported elastic_switch schema version')
+    if expected is not None and record != expected:
+        raise ValueError('elastic_switch metadata does not match the frozen boundary')
+
+
+def _validate_elastic_switch_progress(record, iteration, args):
+    """Check native restored scalars; driver-only counters remain in the common record."""
+    progress = {
+        'iteration': iteration,
+        'consumed_train_samples': args.consumed_train_samples,
+        'consumed_valid_samples': args.consumed_valid_samples,
+        'global_batch_size': args.global_batch_size,
+        'seq_length': args.seq_length,
+    }
+    for key, value in progress.items():
+        if value != record[key]:
+            raise ValueError(f'elastic_switch restored {key} does not match the frozen boundary')
+
+
+def _validate_elastic_switch_options(args, optimizer, opt_param_scheduler):
+    """The optional bridge only supports full synchronous native training snapshots."""
+    forbidden = (
+        'no_save_optim', 'no_save_rng', 'no_load_optim', 'no_load_rng', 'finetune',
+        'async_save', 'override_opt_param_scheduler', 'freeze_all_layers',
+        'auto_detect_ckpt_format', 'use_torch_fsdp2', 'use_megatron_fsdp',
+        'use_checkpoint_args',
+    )
+    if any(getattr(args, key, False) for key in forbidden):
+        raise ValueError('elastic_switch requires full synchronous training-state save/load')
+    overrides = ('override_ckpt_iteration', 'ckpt_step', 'pretrained_checkpoint',
+                 'non_persistent_global_ckpt_dir', 'non_persistent_ckpt_type',
+                 'ckpt_convert_format')
+    if any(getattr(args, key, None) is not None for key in overrides):
+        raise ValueError('elastic_switch does not support checkpoint overrides')
+    if (args.ckpt_format != 'torch_dist' or not getattr(args, 'use_dist_ckpt', False)
+            or not getattr(args, 'dist_ckpt_optim_fully_reshardable', False)
+            or optimizer is None or opt_param_scheduler is None):
+        raise ValueError('elastic_switch requires torch_dist, fully reshardable optimizer and scheduler')
+
+
 def save_checkpoint(
     iteration,
     model,
@@ -688,6 +740,14 @@ def save_checkpoint(
     """
     start_ckpt = time()
     args = get_args()
+    elastic_switch_save = None
+    if checkpointing_context is not None and 'elastic_switch_save' in checkpointing_context:
+        elastic_switch_save = deepcopy(checkpointing_context['elastic_switch_save'])
+        _validate_elastic_switch_record(elastic_switch_save)
+        _validate_elastic_switch_options(args, optimizer, opt_param_scheduler)
+        _validate_elastic_switch_progress(elastic_switch_save, iteration, args)
+        if release or non_persistent_ckpt:
+            raise ValueError('elastic_switch requires a persistent non-release checkpoint')
 
     if args.async_save and not is_empty_async_queue():
         print_rank_0(
@@ -851,6 +911,8 @@ def save_checkpoint(
                 rerun_state=rerun_state,
             )
 
+        if elastic_switch_save is not None:
+            state_dict['elastic_switch'] = deepcopy(elastic_switch_save)
         state_dict['num_floating_point_operations_so_far'] = num_floating_point_operations_so_far
         if ckpt_type == CheckpointType.GLOBAL and ckpt_format == 'torch_dist':
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -1151,7 +1213,9 @@ def save_checkpoint(
                     iteration=iteration,
                     return_base_dir=True,
                 )
-                from megatron.training.utils.checkpoint_utils import get_checkpoint_run_config_filename
+                from megatron.training.utils.checkpoint_utils import (
+                    get_checkpoint_run_config_filename,
+                )
 
                 run_config_filename = get_checkpoint_run_config_filename(checkpoint_name)
 
@@ -1274,9 +1338,9 @@ def save_checkpoint(
         # thread), then writes logits in the background.  Finalize_fns are
         # moved from the checkpoint request to the logits request so that
         # "success" callbacks only fire after both writes are confirmed.
-        from megatron.training.distillation import get_logits_saver
-
         from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
+
+        from megatron.training.distillation import get_logits_saver
 
         logits_saver = get_logits_saver()
         if logits_saver is not None:
@@ -2105,7 +2169,11 @@ def _load_global_dist_base_checkpoint(
         checkpoint_name,
         load_strategy,
         validate_access_integrity=args.ckpt_load_validate_sharding_integrity,
-        strict=args.dist_ckpt_strictness,
+        strict=(
+            'raise_unexpected'
+            if checkpointing_context is not None and 'elastic_switch_expected' in checkpointing_context
+            else args.dist_ckpt_strictness
+        ),
         verify_integrity=args.verify_integrity,
     )
     return state_dict, checkpoint_name, release, CheckpointType.GLOBAL
@@ -2655,6 +2723,18 @@ def load_checkpoint(
     cfg = get_run_config()
     args = get_args()
     load_dir = getattr(args, load_arg)
+    elastic_switch_expected = None
+    if checkpointing_context is not None and 'elastic_switch_expected' in checkpointing_context:
+        checkpointing_context['elastic_switch_validated'] = False
+        elastic_switch_expected = deepcopy(checkpointing_context['elastic_switch_expected'])
+        _validate_elastic_switch_record(elastic_switch_expected)
+        _validate_elastic_switch_options(args, optimizer, opt_param_scheduler)
+        if not restore_training_state or skip_load_to_model_and_opt or not strict:
+            raise ValueError('elastic_switch requires a strict full training-state load')
+        if model_sharded_state_dict_modifier is not None:
+            raise ValueError('elastic_switch does not support model-only remapping')
+        if not checkpoint_exists(load_dir):
+            raise FileNotFoundError(f'elastic_switch checkpoint is missing: {load_dir}')
     loading_pretrained_checkpoint = False
 
     if getattr(args, 'stream_ckpt_dequant', False) and optimizer is not None:
@@ -2720,6 +2800,18 @@ def load_checkpoint(
         raise NotImplementedError(
             f'model_sharded_state_dict_modifier requires a torch_dist checkpoint, got {ckpt_format}'
         )
+
+    if elastic_switch_expected is not None:
+        if state_dict is None or release or ckpt_type != CheckpointType.GLOBAL:
+            raise ValueError('elastic_switch requires a completed non-release global checkpoint')
+        if not dist_checkpointing.check_is_distributed_checkpoint(checkpoint_name):
+            raise ValueError('elastic_switch checkpoint completion metadata is missing')
+        _validate_elastic_switch_record(state_dict.get('elastic_switch'), elastic_switch_expected)
+        saved_args = state_dict.get('args')
+        if saved_args is None or any(
+            getattr(saved_args, key, False) for key in ('no_save_optim', 'no_save_rng')
+        ):
+            raise ValueError('elastic_switch checkpoint lacks full training state')
 
     load_kwargs = {}
     ignore_rng_state = False
@@ -3067,6 +3159,11 @@ def load_checkpoint(
         **load_kwargs,
     )
 
+    if elastic_switch_expected is not None:
+        if state_dict is None or release or ckpt_type != CheckpointType.GLOBAL:
+            raise ValueError('elastic_switch full checkpoint load did not complete')
+        _validate_elastic_switch_record(state_dict.get('elastic_switch'), elastic_switch_expected)
+
     # Checkpoint not loaded.
     if state_dict is None:
         # Iteration and num_floating_point_operations_so_far default to 0.
@@ -3176,6 +3273,8 @@ def load_checkpoint(
             with load_ctx():
                 module.load_state_dict(state_dict, strict=strict)
         except Exception as e:
+            if elastic_switch_expected is not None:
+                raise
             if strict:
                 # Fallback support for backward compatibility breaking changes in TransformerEngine
                 with load_ctx():
@@ -3472,6 +3571,10 @@ def load_checkpoint(
 
     if has_nvidia_modelopt:
         print_distributed_quant_summary(model, msg='After loading checkpoint')
+
+    if elastic_switch_expected is not None:
+        _validate_elastic_switch_progress(elastic_switch_expected, iteration, args)
+        checkpointing_context['elastic_switch_validated'] = True
 
     return iteration, num_floating_point_operations_so_far
 

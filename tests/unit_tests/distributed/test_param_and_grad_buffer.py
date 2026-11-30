@@ -1090,3 +1090,49 @@ def test_expert_parallel_params_get_separate_buffers(use_distributed_optimizer: 
             )
 
     Utils.destroy_model_parallel()
+
+
+def test_deferred_buffer_matches_native_layout():
+    """Deferred layout and final views retain native padding without gradient allocation."""
+    Utils.initialize_model_parallel()
+    try:
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        eager_module = torch.nn.Linear(7, 9, device="cuda", dtype=torch.bfloat16)
+        with torch.device("meta"):
+            meta_module = torch.nn.Linear(7, 9, dtype=torch.bfloat16)
+        eager = DistributedDataParallel(
+            config, DistributedDataParallelConfig(use_distributed_optimizer=True), eager_module
+        )
+        deferred = DistributedDataParallel(
+            config,
+            DistributedDataParallelConfig(use_distributed_optimizer=True),
+            meta_module,
+            defer_allocation=True,
+        )
+        actual, expected = deferred.buffers[0], eager.buffers[0]
+        assert actual.bucket_indices == expected.bucket_indices
+        assert actual.per_bucket_numel_unpadded == expected.per_bucket_numel_unpadded
+        assert actual.numel == expected.numel
+        assert list(actual.param_index_map.values()) == list(expected.param_index_map.values())
+        assert actual.param_data is None and actual.grad_data is None
+        assert not actual.buckets
+        assert all(not hasattr(param, "main_grad") for param in meta_module.parameters())
+        final_storage = torch.empty(actual.numel, device="cuda", dtype=torch.bfloat16)
+        key = next(iter(deferred.buffers_by_key))
+        with pytest.raises(ValueError):
+            deferred.bind_param_buffer(key, final_storage[:-1])
+        deferred.bind_param_buffer(key, final_storage)
+        assert actual.param_data is final_storage
+        assert actual.grad_data is None and not actual.buckets
+        for param, (start, end, _) in actual.param_index_map.items():
+            assert param.data_ptr() == final_storage[start:end].data_ptr()
+        with pytest.raises(RuntimeError):
+            deferred.bind_param_buffer(key, final_storage)
+        deferred.activate_deferred_buffers()
+        for bucket_id, bucket in enumerate(actual.buckets):
+            start, end = actual.bucket_indices[bucket_id]
+            assert bucket.param_data.data_ptr() == final_storage[start:end].data_ptr()
+            assert bucket.grad_data.data_ptr() == actual.grad_data[start:end].data_ptr()
+            assert bucket.numel_unpadded == expected.buckets[bucket_id].numel_unpadded
+    finally:
+        Utils.destroy_model_parallel()

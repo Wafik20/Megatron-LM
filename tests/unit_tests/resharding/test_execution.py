@@ -12,7 +12,11 @@ import pytest
 import torch
 
 from megatron.core.resharding.copy_services.base import CopyService
-from megatron.core.resharding.execution import execute_reshard_plan
+from megatron.core.resharding.execution import (
+    execute_reshard_plan,
+    execute_transfer_window,
+    transfer_window_scratch_bytes,
+)
 from megatron.core.resharding.transforms import ReshardTransform
 from megatron.core.resharding.utils import ReshardPlan, TransferOp
 from tests.unit_tests.test_utilities import Utils
@@ -450,3 +454,205 @@ class TestEdgeCases:
 
         service = MockCopyService()
         _run(plan, None, dst_module, service)
+
+
+class TestTransferWindow:
+    """Strict batch-local execution without module caches or per-window plan resets."""
+
+    @staticmethod
+    def _ops(slices):
+        return (
+            [_make_transfer_op("weight", 0, True, slices, slices, 0)],
+            [_make_transfer_op("weight", 0, False, slices, slices, 0)],
+        )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_partial_windows_and_exact_aggregate_scratch(self, dtype):
+        src = torch.arange(24, device="cuda", dtype=dtype).reshape(4, 6)
+        dst = torch.zeros_like(src)
+        service = MockCopyService()
+        full_plan = ReshardPlan([], [], total_tasks=1000)
+        service.set_plan(full_plan)
+        for start in (0, 3):
+            sends, recvs = self._ops((slice(None), slice(start, start + 3)))
+            expected = 2 * 4 * 3 * src.element_size()
+            assert (
+                transfer_window_scratch_bytes(
+                    sends, recvs, src_bindings={"weight": src}, dst_bindings={"weight": dst}
+                )
+                == expected
+            )
+            assert (
+                execute_transfer_window(
+                    sends,
+                    recvs,
+                    src_bindings={"weight": src},
+                    dst_bindings={"weight": dst},
+                    service=service,
+                    max_scratch_bytes=expected,
+                )
+                == expected
+            )
+            assert service.plan is full_plan
+        assert torch.equal(src, dst)
+        assert service.runs == [([0], [0]), ([0], [0])]
+
+    @pytest.mark.parametrize("role", ["source", "receiver", "idle"])
+    def test_one_sided_and_idle_ranks_enter_service(self, role):
+        tensor = torch.zeros(4, device="cuda")
+        sends, recvs = self._ops((slice(None),))
+        service = MockCopyService()
+        execute_transfer_window(
+            sends if role == "source" else [],
+            recvs if role == "receiver" else [],
+            src_bindings={"weight": tensor} if role == "source" else {},
+            dst_bindings={"weight": tensor} if role == "receiver" else {},
+            service=service,
+            max_scratch_bytes=0,
+        )
+        assert len(service.runs) == 1
+
+    def test_cap_rejection_precedes_submission(self):
+        src = torch.ones(4, 6, device="cuda")
+        dst = torch.zeros_like(src)
+        sends, recvs = self._ops((slice(None), slice(0, 3)))
+        service = MockCopyService()
+        with pytest.raises(ValueError, match="scratch.*exceeds"):
+            execute_transfer_window(
+                sends,
+                recvs,
+                src_bindings={"weight": src},
+                dst_bindings={"weight": dst},
+                service=service,
+                max_scratch_bytes=95,
+            )
+        assert not service.sends and not service.recvs and not service.runs
+
+    @pytest.mark.parametrize("side", ["source", "receiver"])
+    def test_missing_binding_is_an_error(self, side):
+        sends, recvs = self._ops((slice(None),))
+        service = MockCopyService()
+        with pytest.raises(ValueError, match="Missing transfer binding"):
+            execute_transfer_window(
+                sends if side == "source" else [],
+                recvs if side == "receiver" else [],
+                src_bindings={},
+                dst_bindings={},
+                service=service,
+            )
+        assert not service.runs
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float64, torch.int32])
+    def test_unsupported_dtype(self, dtype):
+        sends, _ = self._ops((slice(None),))
+        with pytest.raises(ValueError, match="ordinary CUDA BF16/FP32"):
+            execute_transfer_window(
+                sends,
+                [],
+                src_bindings={"weight": torch.ones(4, device="cuda", dtype=dtype)},
+                dst_bindings={},
+                service=MockCopyService(),
+            )
+
+    @pytest.mark.parametrize(
+        "slices",
+        [(slice(0, 5),), (slice(-1, 2),), (slice(1, 1),), (slice(None, None, 2),), (), (0,)],
+    )
+    def test_invalid_slices(self, slices):
+        sends, _ = self._ops(slices)
+        with pytest.raises(ValueError, match="slice"):
+            execute_transfer_window(
+                sends,
+                [],
+                src_bindings={"weight": torch.ones(4, device="cuda")},
+                dst_bindings={},
+                service=MockCopyService(),
+            )
+
+    def test_overlapping_writes_and_aliases_rejected(self):
+        dst = torch.zeros(8, device="cuda")
+        recvs = [
+            _make_transfer_op("weight", 0, False, (slice(0, 4),), (slice(0, 4),), 0),
+            _make_transfer_op("weight", 0, False, (slice(3, 7),), (slice(0, 4),), 1),
+        ]
+        for bindings in ({"weight": dst}, {"weight": dst, "alias": dst[2:]}):
+            with pytest.raises(ValueError, match="Overlapping destination"):
+                execute_transfer_window(
+                    [], recvs, src_bindings={}, dst_bindings=bindings, service=MockCopyService()
+                )
+            recvs[1] = _make_transfer_op("alias", 0, False, (slice(0, 4),), (slice(0, 4),), 1)
+
+    def test_nonoverlapping_rectangles_in_same_window(self):
+        dst = torch.zeros(4, 6, device="cuda")
+        recvs = [
+            _make_transfer_op(
+                "weight",
+                0,
+                False,
+                (slice(None), slice(i, i + 3)),
+                (slice(None), slice(i, i + 3)),
+                i,
+            )
+            for i in (0, 3)
+        ]
+        assert (
+            transfer_window_scratch_bytes([], recvs, src_bindings={}, dst_bindings={"weight": dst})
+            == dst.numel() * dst.element_size()
+        )
+
+    def test_local_dtype_mismatch_and_in_place_rejected(self):
+        src = torch.ones(4, device="cuda")
+        sends, recvs = self._ops((slice(None),))
+        for dst, message in [(src.bfloat16(), "dtype mismatch"), (src, "disjoint")]:
+            with pytest.raises(ValueError, match=message):
+                execute_transfer_window(
+                    sends,
+                    recvs,
+                    src_bindings={"weight": src},
+                    dst_bindings={"weight": dst},
+                    service=MockCopyService(),
+                )
+
+    def test_peer_shape_and_overlapping_binding_rejected(self):
+        src = torch.ones(4, device="cuda")
+        sends, _ = self._ops((slice(None),))
+        sends[0].peer_slice = (slice(0, 3),)
+        with pytest.raises(ValueError, match="Peer slice shape"):
+            transfer_window_scratch_bytes(sends, [], src_bindings={"weight": src}, dst_bindings={})
+        sends[0].peer_slice = (slice(None),)
+        with pytest.raises(ValueError, match="overlapping storage"):
+            transfer_window_scratch_bytes(
+                sends, [], src_bindings={"weight": src[:1].expand(4)}, dst_bindings={}
+            )
+
+    def test_quantized_binding_rejected(self):
+        # Native torch quantization is CPU-only; rejection must happen before
+        # any submission or attempted staging/dequantization.
+        quantized = torch.quantize_per_tensor(torch.ones(4), 0.1, 0, torch.qint8)
+        sends, _ = self._ops((slice(None),))
+        with pytest.raises(ValueError, match="ordinary CUDA BF16/FP32"):
+            transfer_window_scratch_bytes(
+                sends, [], src_bindings={"weight": quantized}, dst_bindings={}
+            )
+
+    def test_native_local_copy_completion(self):
+        from megatron.core.resharding.copy_services.nccl_copy_service import NCCLCopyService
+
+        Utils.initialize_distributed()
+        rank = torch.distributed.get_rank()
+        src = torch.arange(24, device="cuda", dtype=torch.float32).reshape(4, 6).t()
+        dst = torch.zeros_like(src)
+        sends, recvs = self._ops(_full_slice(2))
+        sends[0].peer_rank = recvs[0].peer_rank = rank
+        service = NCCLCopyService()
+        service.set_plan(ReshardPlan(sends, recvs, total_tasks=torch.distributed.get_world_size()))
+        execute_transfer_window(
+            sends,
+            recvs,
+            src_bindings={"weight": src},
+            dst_bindings={"weight": dst},
+            service=service,
+        )
+        # This is the caller's destructive-retirement boundary, not executor policy.
+        torch.cuda.synchronize()
+        assert torch.equal(src, dst)

@@ -153,3 +153,209 @@ def test_dp_reshardable_checkpoint_excludes_final_bucket_padding(dp_rank):
             expected_offset += chunk.data.numel()
             assert expected_offset <= 13
         assert expected_offset == min((dp_rank + 1) * 8, 13)
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1, 3])
+def test_optimizer_ownership_without_gradient_storage(dp_rank):
+    """Native metadata describes row-crossing and zero-owned shards without buckets."""
+    parameter = torch.nn.Parameter(torch.empty((3, 3), dtype=torch.bfloat16, device="meta"))
+    buffer = SimpleNamespace(
+        data_parallel_group=SimpleNamespace(rank=lambda: dp_rank, size=lambda: 4),
+        num_optimizer_shards=4,
+        bucket_indices=[(0, 16)],
+        param_index_map={parameter: (0, 9, 0)},
+        param_dtype=torch.bfloat16,
+        grad_data=None,
+        buckets=[],
+    )
+    ranges = DistributedOptimizer._build_gbuf_range_map(buffer)
+    param_map = next(iter(ranges.values()))[0]["param_map"]
+    if dp_rank == 3:
+        assert not param_map
+    else:
+        owned = param_map[parameter]["param"]
+        assert (owned.start, owned.end) == (dp_rank * 4, (dp_rank + 1) * 4)
+    assert buffer.grad_data is None
+    assert not buffer.buckets
+
+
+def _deferred_adam_fixture(monkeypatch, dp_rank=1, parameter_count=1):
+    """Use real native AdamW with metadata-only buffers to isolate adoption."""
+    parameters = [
+        torch.nn.Parameter(torch.ones((3, 3), device="cuda", dtype=torch.bfloat16))
+        for _ in range(parameter_count)
+    ]
+    parameter = parameters[0]
+    group = SimpleNamespace(rank=lambda: dp_rank, size=lambda: 4)
+    buffer = SimpleNamespace(
+        data_parallel_group=group,
+        num_optimizer_shards=4,
+        bucket_indices=[(index * 16, (index + 1) * 16) for index in range(parameter_count)],
+        per_bucket_numel_unpadded=[9] * parameter_count,
+        param_index_map={
+            param: (index * 16, index * 16 + 9, index) for index, param in enumerate(parameters)
+        },
+        param_dtype=torch.bfloat16,
+        grad_data=None,
+        buckets=[],
+    )
+    ddp_config = SimpleNamespace(
+        use_megatron_fsdp=False,
+        num_distributed_optimizer_instances=1,
+        overlap_grad_reduce=False,
+        overlap_param_gather=False,
+    )
+    backend = torch.optim.AdamW([{"params": parameters, "lr_mult": 1.0}], lr=0.01)
+
+    def reject_eager(*args, **kwargs):
+        raise AssertionError("Deferred construction must not allocate/load eager state")
+
+    monkeypatch.setattr(backend, "load_state_dict", reject_eager)
+    monkeypatch.setattr(DistributedOptimizer, "_build_model_and_main_param_groups", reject_eager)
+    optimizer = DistributedOptimizer(
+        backend,
+        OptimizerConfig(bf16=True, use_distributed_optimizer=True),
+        None,
+        reject_eager,
+        model_chunks=[SimpleNamespace(ddp_config=ddp_config)],
+        per_model_buffers={0: [buffer]},
+        data_parallel_group=group,
+        data_parallel_group_gloo=None,
+        data_parallel_group_idx=0,
+        distributed_optimizer_instance_id=0,
+        defer_state_allocation=True,
+    )
+    assert not backend.state
+    assert buffer.grad_data is None
+    assert not optimizer.per_model_bucket_groups
+    control = {
+        "optimizer": {
+            "param_groups": [{k: v for k, v in backend.param_groups[0].items() if k != "params"}]
+        }
+    }
+    return optimizer, parameter, buffer, control
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("initialized", [False, True])
+def test_deferred_adam_adopts_storage_and_native_step(monkeypatch, initialized):
+    optimizer, parameter, buffer, control = _deferred_adam_fixture(monkeypatch)
+    control["state_initialized"] = initialized
+    master = torch.full((4,), 1.0001, dtype=torch.float32, device="cuda")
+    moments = [torch.full_like(master, value) for value in (0.25, 0.5)]
+    step = torch.tensor(7.0) if initialized else None
+    optimizer.bind_received_shard(
+        parameter,
+        master=master,
+        exp_avg=moments[0] if initialized else None,
+        exp_avg_sq=moments[1] if initialized else None,
+        step=step,
+    )
+    assert parameter.main_param is master
+    assert optimizer.optimizer.param_groups[0]["params"][0] is master
+    assert master[0].item() != master[0].bfloat16().float().item()
+    if initialized:
+        assert optimizer.optimizer.state[master]["exp_avg"] is moments[0]
+        assert optimizer.optimizer.state[master]["exp_avg_sq"] is moments[1]
+        assert optimizer.optimizer.state[master]["step"] is step
+    else:
+        assert not optimizer.optimizer.state
+    with pytest.raises(RuntimeError, match="before stepping"):
+        optimizer.step_with_ready_grads()
+    with pytest.raises(RuntimeError, match="before training"):
+        optimizer.prepare_grads()
+    with pytest.raises(ValueError, match="Activate DDP"):
+        optimizer.activate_received_state(control)
+
+    buffer.grad_data = torch.empty(16, device="cuda")
+    buffer.buckets = [object()]
+    monkeypatch.setattr("megatron.core.optimizer.distrib_optimizer.partition_buckets", lambda _: [])
+    optimizer.activate_received_state(control)
+    assert optimizer.optimizer.param_groups[0]["lr_mult"] == 1.0
+    assert optimizer.optimizer.param_groups[0]["lr"] == 0.01
+    assert optimizer.optimizer.param_groups[0]["params"][0].data_ptr() == master.data_ptr()
+    master.grad = torch.ones_like(master)
+    # This unit test isolates the native backend update; the full fixture tests DDP resumption.
+    optimizer.optimizer.step()
+    assert optimizer.optimizer.state[master]["step"].item() == (8 if initialized else 1)
+    with pytest.raises(RuntimeError, match="already been activated"):
+        optimizer.activate_received_state(control)
+
+
+@pytest.mark.internal
+def test_deferred_adam_rejects_missing_or_inconsistent_state(monkeypatch):
+    optimizer, parameter, buffer, control = _deferred_adam_fixture(monkeypatch)
+    control["state_initialized"] = True
+    with pytest.raises(ValueError, match="Not all locally owned"):
+        optimizer.activate_received_state(control)
+    master = torch.ones(4, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="Both Adam moments"):
+        optimizer.bind_received_shard(
+            parameter, master=master, exp_avg=master, exp_avg_sq=None, step=None
+        )
+    with pytest.raises(ValueError, match="owned FP32"):
+        optimizer.bind_received_shard(
+            parameter, master=master[:2], exp_avg=None, exp_avg_sq=None, step=None
+        )
+    optimizer.bind_received_shard(
+        parameter, master=master, exp_avg=None, exp_avg_sq=None, step=None
+    )
+    with pytest.raises(ValueError, match="already been bound"):
+        optimizer.bind_received_shard(
+            parameter, master=master, exp_avg=None, exp_avg_sq=None, step=None
+        )
+    with pytest.raises(ValueError, match="moments disagree"):
+        optimizer.activate_received_state(control)
+    control["state_initialized"] = False
+    control["optimizer"]["param_groups"][0]["lr_mult"] = 2.0
+    with pytest.raises(ValueError, match="identity/order"):
+        optimizer.activate_received_state(control)
+
+
+@pytest.mark.internal
+def test_deferred_adam_zero_owned_shards(monkeypatch):
+    optimizer, parameter, buffer, control = _deferred_adam_fixture(monkeypatch, dp_rank=3)
+    control["state_initialized"] = False
+    assert not optimizer.model_param_gbuf_map
+    assert optimizer.optimizer.param_groups[0]["params"] == []
+    with pytest.raises(ValueError, match="not owned"):
+        optimizer.bind_received_shard(
+            parameter,
+            master=torch.empty(0, device="cuda"),
+            exp_avg=None,
+            exp_avg_sq=None,
+            step=None,
+        )
+    buffer.grad_data = torch.empty(16, device="cuda")
+    buffer.buckets = [object()]
+    monkeypatch.setattr("megatron.core.optimizer.distrib_optimizer.partition_buckets", lambda _: [])
+    optimizer.activate_received_state(control)
+    assert not optimizer.optimizer.state
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("overlap", ["master", "moment"])
+def test_deferred_adam_rejects_cross_parameter_storage_overlap(monkeypatch, overlap):
+    optimizer, _, _, control = _deferred_adam_fixture(monkeypatch, parameter_count=2)
+    control["state_initialized"] = True
+    parameters = optimizer.model_float16_groups[0]
+    masters = [torch.ones(4, device="cuda") for _ in parameters]
+    first_moments = [torch.zeros(4, device="cuda") for _ in parameters]
+    if overlap == "master":
+        masters[1] = masters[0]
+    else:
+        shared_storage = torch.zeros(6, device="cuda")
+        first_moments = [shared_storage[:4], shared_storage[2:]]
+    for parameter, master, exp_avg in zip(parameters, masters, first_moments):
+        optimizer.bind_received_shard(
+            parameter,
+            master=master,
+            exp_avg=exp_avg,
+            exp_avg_sq=torch.zeros(4, device="cuda"),
+            step=torch.tensor(7.0),
+        )
+    # Duplicate masters overwrite the backend's state key, but must not erase interval evidence.
+    with pytest.raises(ValueError, match="overlap across parameters"):
+        optimizer.activate_received_state(control)
+    with pytest.raises(RuntimeError, match="before stepping"):
+        optimizer.step_with_ready_grads()

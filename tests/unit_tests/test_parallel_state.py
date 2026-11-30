@@ -12,6 +12,79 @@ world_size = Utils.world_size
 test_parallel_order = ['tp-cp-ep-dp-pp', 'tp-cp-pp-ep-dp']
 
 
+@pytest.mark.parametrize('destroy_process_groups', [False, True])
+def test_destroy_model_parallel_group_ownership(monkeypatch, destroy_process_groups):
+    """Opt-in destruction follows registration order, not singleton alias order."""
+    first, gloo, last, world = object(), object(), object(), object()
+    destroyed = []
+
+    class MockGroup:
+        WORLD = world
+
+    monkeypatch.setattr(torch.distributed, 'group', MockGroup)
+    monkeypatch.setattr(torch.distributed, 'destroy_process_group', destroyed.append)
+    monkeypatch.setitem(torch.distributed.distributed_c10d._world.pg_map, gloo, ('gloo', None))
+    monkeypatch.setattr(
+        ps,
+        '_global_process_group_list',
+        [None, first, world, gloo, first, torch.distributed.GroupMember.NON_GROUP_MEMBER, last],
+    )
+    monkeypatch.setattr(ps, '_DATA_PARALLEL_GROUP_GLOO', gloo)
+    monkeypatch.setattr(ps, '_DATA_PARALLEL_GROUP_WITH_CP_GLOO', None)
+    monkeypatch.setattr(ps, '_EXPERT_DATA_PARALLEL_GROUP_GLOO', None)
+    monkeypatch.setattr(ps, '_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO', None)
+    monkeypatch.setattr(ps, '_TENSOR_MODEL_PARALLEL_GROUP', first)
+    monkeypatch.setattr(ps, '_HIERARCHICAL_CONTEXT_PARALLEL_GROUPS', [last])
+    monkeypatch.setattr(ps, '_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO', gloo)
+
+    if destroy_process_groups:
+        # Alias handles must not be destroyed again by the legacy Gloo cleanup.
+        monkeypatch.setattr(ps, '_DATA_PARALLEL_GROUP_WITH_CP_GLOO', gloo)
+        monkeypatch.setattr(ps, '_EXPERT_DATA_PARALLEL_GROUP_GLOO', gloo)
+        monkeypatch.setattr(ps, '_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO', gloo)
+        ps.destroy_model_parallel(destroy_process_groups=True)
+        assert destroyed == [first, gloo, last]
+        assert ps._HIERARCHICAL_CONTEXT_PARALLEL_GROUPS is None
+        assert ps._INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO is None
+        ps.destroy_model_parallel(destroy_process_groups=True)
+        assert destroyed == [first, gloo, last]
+    else:
+        ps.destroy_model_parallel()
+        assert destroyed == [gloo]
+    assert ps._TENSOR_MODEL_PARALLEL_GROUP is None
+    assert ps._DATA_PARALLEL_GROUP_GLOO is None
+    assert ps._global_process_group_list is None
+    assert world not in destroyed
+
+
+def test_destroy_model_parallel_reinitialize_preserves_world():
+    Utils.initialize_distributed()
+    world = torch.distributed.group.WORLD
+    ps.destroy_model_parallel(destroy_process_groups=True)
+    try:
+        for order in test_parallel_order:
+            ps.initialize_model_parallel(order=order)
+            groups = list(ps._global_process_group_list)
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+            ps.destroy_model_parallel(destroy_process_groups=True)
+            assert not ps.model_parallel_is_initialized()
+            assert torch.distributed.group.WORLD is world
+            assert torch.distributed.is_initialized()
+            assert all(
+                group not in torch.distributed.distributed_c10d._world.pg_map
+                for group in groups
+                if group is not None and group is not world
+            )
+            value = torch.ones(1, device='cuda')
+            torch.distributed.all_reduce(value, group=world)
+            assert value.item() == torch.distributed.get_world_size()
+    finally:
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+        ps.destroy_model_parallel(destroy_process_groups=True)
+
+
 def test_inject_gtp_remat_axis():
     # Decoder/dense axis: GTP_remat is injected after 'cp', so CP keeps the more-local
     # (smaller-stride) placement and GTP_remat sits one step further out.

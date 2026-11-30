@@ -472,6 +472,7 @@ def _get_megatron_optimizer_based_on_param_groups(
     distributed_optimizer_instance_id: Optional[int] = 0,
     pg_collection: Optional[ProcessGroupCollection] = None,
     skip_megatron_wrapping: bool = False,
+    defer_state_allocation: bool = False,
 ) -> Union[MegatronOptimizer, Tuple[Optional[torch.optim.Optimizer], Optional[Callable]]]:
     """Get Megatron optimizer based on parameter groups.
 
@@ -488,6 +489,8 @@ def _get_megatron_optimizer_based_on_param_groups(
             optimizer. Defaults to None.
         distributed_optimizer_instance_id (int, optional): Distributed optimizer instance. Defaults
             0.
+        defer_state_allocation (bool): Defer distributed AdamW masters and moments until
+            received storage is bound and activated.
         skip_megatron_wrapping (bool): if True, return a
             ``(optimizer, init_state_fn)`` tuple of the raw PyTorch optimizer
             without any Megatron wrapping. Useful when the caller
@@ -497,6 +500,11 @@ def _get_megatron_optimizer_based_on_param_groups(
         Instance of MegatronOptimizer, or ``(optimizer, init_state_fn)`` when
         *skip_megatron_wrapping=True*.
     """
+    if defer_state_allocation and (
+        not config.use_distributed_optimizer or config.optimizer != "adam" or skip_megatron_wrapping
+    ):
+        raise ValueError("Deferred state is supported only by the distributed AdamW wrapper.")
+
     # All param_groups passed here must belong to the same optimizer type (adam / sgd).
     # Callers are responsible for splitting by optimizer type before calling this function.
 
@@ -677,6 +685,7 @@ def _get_megatron_optimizer_based_on_param_groups(
             data_parallel_group_gloo=data_parallel_group_gloo,
             data_parallel_group_idx=data_parallel_group_idx,
             distributed_optimizer_instance_id=distributed_optimizer_instance_id,
+            defer_state_allocation=defer_state_allocation,
         )
         # This is needed for case where num_distributed_optimizer_instances > 1. In this case,
         # weight gradients are all-reduced across optimizer instances, so each instance has
@@ -1042,6 +1051,7 @@ def get_megatron_optimizer(
     pg_collection: Optional[ProcessGroupCollection] = None,
     dump_param_to_param_group_map: Optional[str] = None,
     param_group_process_group: Optional[torch.distributed.ProcessGroup] = None,
+    defer_state_allocation: bool = False,
 ) -> MegatronOptimizer:
     """Retrieve the Megatron optimizer for model chunks.
 
@@ -1060,12 +1070,30 @@ def get_megatron_optimizer(
             in underlying Megatron optimizers.
         pg_collection: Optional unified process group for distributed training.
         dump_param_to_param_group_map (Optional[str]): path to dump parameter to param group map.
+        defer_state_allocation (bool): Construct inactive distributed AdamW after final DDP
+            parameter binding. Explicit process groups are required and Gloo is disabled.
+
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
 
     Returns:
         Instance of MegatronOptimizer.
     """
+
+    if defer_state_allocation:
+        if (
+            not config.use_distributed_optimizer
+            or config.optimizer != "adam"
+            or pg_collection is None
+            or config.overlap_param_gather_with_optimizer_step
+            or config.use_precision_aware_optimizer
+            or config.optimizer_cpu_offload
+            or config.optimizer_cuda_graph
+            or not config.bf16
+            or not config.decoupled_weight_decay
+        ):
+            raise ValueError("Deferred AdamW requires explicit process groups and no overlap.")
+        use_gloo_process_groups = False
 
     # A MimoModel routes to the heterogeneous per-module optimizer builder.
     from megatron.core.models.mimo.model.base import MimoModel
@@ -1242,6 +1270,10 @@ def get_megatron_optimizer(
             buffer_name='buffers',
             process_group=param_group_process_group,
         )
+        if defer_state_allocation and any(
+            chunk.expert_parallel_buffers for chunk in dense_model_chunks
+        ):
+            raise ValueError("Deferred state supports dense parameters only.")
         for model_chunk in dense_model_chunks:
             model_chunk.overlap_param_gather_with_optimizer_step = (
                 overlap_param_gather_with_optimizer_step
@@ -1258,6 +1290,7 @@ def get_megatron_optimizer(
             _get_megatron_optimizer_based_on_param_groups(
                 config=config,
                 model_chunks=dense_model_chunks,
+                defer_state_allocation=defer_state_allocation,
                 param_groups=param_groups,
                 per_model_buffers=buffers,
                 model_parallel_group=mp_group,

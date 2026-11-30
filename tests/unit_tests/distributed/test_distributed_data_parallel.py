@@ -9,6 +9,7 @@ from megatron.core.distributed import DistributedDataParallel, DistributedDataPa
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -196,3 +197,98 @@ class TestExpertGradientScalingFactorGTPRemat:
             f"gtp={gtp} egtp={egtp}: expert_gradient_scaling_factor={expert_factor} != "
             f"(1/dp_cp_group.size()={1.0/dp_cp_size}) * (egtp/gtp={expected_correction})"
         )
+
+
+class TestDeferredDistributedDataParallel:
+    def setup_method(self):
+        Utils.initialize_model_parallel()
+
+    def teardown_method(self):
+        Utils.destroy_model_parallel()
+
+    def test_alias_binding_and_native_backward(self):
+        with torch.device("meta"):
+            module = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        old_weight = module.weight
+        module.register_parameter("tied_weight", old_weight)
+        old_weight.tensor_model_parallel = True
+        old_weight.partition_dim = 0
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp = DistributedDataParallel(
+            config,
+            DistributedDataParallelConfig(use_distributed_optimizer=True),
+            module,
+            defer_allocation=True,
+        )
+        assert not ddp.grad_accs and not ddp.backward_hook_handles
+        assert not ddp.bucket_groups and not ddp.remove_forward_pre_hook_handles
+        with pytest.raises(RuntimeError):
+            ddp.activate_deferred_buffers()
+        key, buffer = next(iter(ddp.buffers_by_key.items()))
+        storage = torch.ones(buffer.numel, device="cuda", dtype=torch.bfloat16)
+        ddp.bind_param_buffer(key, storage)
+        assert module.weight is module.tied_weight
+        assert module.weight is not old_weight
+        assert module.weight.tensor_model_parallel and module.weight.partition_dim == 0
+        assert old_weight not in buffer.param_index_map
+        assert module.weight in ddp.full_param_layout.layouts[key].param_index_map
+        assert not hasattr(module.weight, "main_grad")
+        inputs = torch.ones(2, 4, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError):
+            ddp(inputs)
+        ddp.activate_deferred_buffers()
+        assert len(ddp.backward_hook_handles) == 1
+        with pytest.raises(RuntimeError):
+            ddp.activate_deferred_buffers()
+        ddp.zero_grad_buffer()
+        ddp(inputs).sum().backward()
+        testing.assert_close(module.weight.main_grad, torch.full_like(module.weight, 2))
+        assert module.weight.grad is None
+
+    def test_retirement_removes_hooks_without_releasing_payload(self, monkeypatch):
+        module = torch.nn.Linear(4, 4, device="cuda", dtype=torch.bfloat16)
+        ddp = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            DistributedDataParallelConfig(
+                use_distributed_optimizer=True, overlap_param_gather=True
+            ),
+            module,
+        )
+        payload = ddp.buffers[0].param_data
+        payload_ptr = payload.data_ptr()
+        handles = list(ddp.backward_hook_handles)
+        forward_handles = list(ddp.remove_forward_pre_hook_handles.values())
+        ready_callback = getattr(module.weight, PARAM_READY_CALLBACK_ATTR)
+
+        def unexpected_communication(*args, **kwargs):
+            pytest.fail("Retirement or a retired wrapper dispatched communication")
+
+        for group in ddp.bucket_groups:
+            monkeypatch.setattr(group, "start_param_sync", unexpected_communication)
+            monkeypatch.setattr(group, "finish_param_sync", unexpected_communication)
+            monkeypatch.setattr(group, "start_grad_sync", unexpected_communication)
+            monkeypatch.setattr(group, "finish_grad_sync", unexpected_communication)
+        monkeypatch.setattr(torch.distributed, "broadcast", unexpected_communication)
+        ddp.retire_for_redistribution()
+        assert not ddp.grad_accs and not ddp.backward_hook_handles
+        assert not ddp.remove_forward_pre_hook_handles
+        for handle in handles + forward_handles:
+            assert handle.id not in (handle.hooks_dict_ref() or {})
+        assert not hasattr(module.weight, PARAM_READY_CALLBACK_ATTR)
+        ready_callback()
+        assert ddp.buffers[0].param_data is payload
+        assert payload.data_ptr() == payload_ptr
+        start, end, _ = ddp.buffers[0].param_index_map[module.weight]
+        torch.testing.assert_close(module.weight, payload[start:end].view_as(module.weight))
+        inputs = torch.ones(2, 4, device="cuda", dtype=torch.bfloat16)
+        for operation in (
+            lambda: ddp(inputs),
+            ddp.start_param_sync,
+            ddp.start_grad_sync,
+            ddp.finish_grad_sync,
+            ddp.broadcast_params,
+            ddp.enable_forward_pre_hook,
+            ddp.retire_for_redistribution,
+        ):
+            with pytest.raises(RuntimeError, match="retired"):
+                operation()

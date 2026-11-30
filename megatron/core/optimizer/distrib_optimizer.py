@@ -2,6 +2,7 @@
 
 """Megatron distributed optimizer."""
 
+import copy
 import gc
 import itertools
 import logging
@@ -320,8 +321,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             f"by the group the optimizer shards over."
         )
 
-        bucket = param_and_grad_buffer.buckets[bucket_index]
-        gbuf_size = bucket.grad_data.numel()
+        bucket_offset, bucket_end = param_and_grad_buffer.bucket_indices[bucket_index]
+        gbuf_size = bucket_end - bucket_offset
         assert (
             gbuf_size % data_parallel_world_size == 0
         ), f"Each bucket's buffer size should be divisible by {data_parallel_world_size}"
@@ -335,7 +336,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             gbuf_world_end = min(gbuf_size, gbuf_world_start + max_gbuf_range_size)
             # Add bucket's offset in grad buffer.
             gbuf_world_range = Range(
-                gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset
+                gbuf_world_start + bucket_offset, gbuf_world_end + bucket_offset
             )
             gbuf_world_all_ranges.append(gbuf_world_range)
 
@@ -344,7 +345,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # Get each param's ranges.
         param_range_map = cls._build_model_gbuf_param_range_map(
-            param_and_grad_buffer.param_index_map, gbuf_world_range, bucket.offset
+            param_and_grad_buffer.param_index_map, gbuf_world_range, bucket_offset
         )
 
         # Group into dict.
@@ -370,7 +371,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         return {
             _get_dtype_key(param_and_grad_buffer.param_dtype): [
                 cls._build_model_gbuf_range(param_and_grad_buffer, bucket_index)
-                for bucket_index in range(len(param_and_grad_buffer.buckets))
+                for bucket_index in range(len(param_and_grad_buffer.bucket_indices))
             ]
         }
 
@@ -760,6 +761,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_group_gloo: Optional[torch.distributed.ProcessGroup],
         data_parallel_group_idx: int,
         distributed_optimizer_instance_id: int,
+        defer_state_allocation: bool = False,
     ):
         """Initializes the distributed optimizer for FP16, BF16, and FP32.
 
@@ -791,17 +793,49 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 used by distributed checkpointing logic.
             distributed_optimizer_instance_id (int): Unique identifier for the
                 distributed optimizer instance.
+            defer_state_allocation (bool): Adopt received FP32 shards instead of allocating
+                masters. Requires final DDP Parameters; gradients may still be absent.
         """
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
 
+        if defer_state_allocation:
+            if (
+                optimizer is None
+                or not isinstance(optimizer, (Adam, torch.optim.AdamW))
+                or config.optimizer != "adam"
+                or not config.bf16
+                or not config.decoupled_weight_decay
+                or config.use_precision_aware_optimizer
+                or config.optimizer_cpu_offload
+                or config.optimizer_cuda_graph
+                or grad_scaler is not None
+            ):
+                raise ValueError("Deferred state requires ordinary BF16 distributed AdamW.")
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    if not param.is_cuda or param.dtype != torch.bfloat16:
+                        raise ValueError(
+                            "Bind all final BF16 CUDA Parameters before the optimizer."
+                        )
+            if optimizer.state:
+                raise ValueError("Deferred construction requires an uninitialized optimizer.")
+        self._deferred_state_allocation = defer_state_allocation
         super().__init__(optimizer, config, grad_scaler, init_state_fn)
         self.model_chunks = model_chunks
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
+        if defer_state_allocation and (
+            self.ddp_config.use_megatron_fsdp
+            or self.ddp_config.num_distributed_optimizer_instances != 1
+            or self.ddp_config.overlap_grad_reduce
+            or self.ddp_config.overlap_param_gather
+            or data_parallel_group_gloo is not None
+        ):
+            raise ValueError("Deferred state requires non-overlapped DDP and explicit GPU groups.")
         # Retained only between loading-template creation and load_state_dict().
         self._checkpoint_version_for_load = None
 
@@ -841,8 +875,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 gbuf_idx += 1
 
         self.per_model_bucket_groups = {}
-        for model_idx, buffers in self.per_model_buffers.items():
-            self.per_model_bucket_groups[model_idx] = partition_buckets(buffers)
+        if not defer_state_allocation:
+            for model_idx, buffers in self.per_model_buffers.items():
+                self.per_model_bucket_groups[model_idx] = partition_buckets(buffers)
 
         self.gbuf_ranges = []
         self.per_bucket_numel = []
@@ -852,16 +887,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.per_bucket_numel.append(
                 {
                     _get_dtype_key(buffer.param_dtype): [
-                        bucket.grad_data.numel() for bucket in buffer.buckets
+                        end - start for start, end in buffer.bucket_indices
                     ]
                 }
             )
             self.per_bucket_numel_unpadded.append(
-                {
-                    _get_dtype_key(buffer.param_dtype): [
-                        bucket.numel_unpadded for bucket in buffer.buckets
-                    ]
-                }
+                {_get_dtype_key(buffer.param_dtype): list(buffer.per_bucket_numel_unpadded)}
             )
             self.gbuf_ranges.append(self._build_gbuf_range_map(buffer))
         self.model_param_gbuf_map = self._build_model_param_gbuf_map(self.gbuf_ranges)
@@ -884,6 +915,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self._build_optimizer_group_ranges(self.optimizer.param_groups, self.gbuf_ranges)
         )
 
+        if defer_state_allocation:
+            self.model_float16_groups = [g["params"] for g in self.opt_group_ranges]
+            self.model_fp32_groups = [[] for _ in self.opt_group_ranges]
+            self.shard_float16_groups = [[None] * len(g) for g in self.model_float16_groups]
+            self.shard_fp32_groups = [[] for _ in self.opt_group_ranges]
+            self.shard_fp32_from_float16_groups = [
+                [None] * len(g) for g in self.model_float16_groups
+            ]
+            for group, shards in zip(
+                self.optimizer.param_groups, self.shard_fp32_from_float16_groups
+            ):
+                group["params"] = shards
+            self._received_shards = set()
+            self._received_storage_intervals = []
+            return
+
         # Allocate main param shards.
         (
             self.model_float16_groups,
@@ -902,6 +949,145 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
+
+    def bind_received_shard(self, model_param, *, master, exp_avg, exp_avg_sq, step):
+        """Adopt final FP32 storage for one locally owned BF16 parameter shard.
+
+        ``model_param`` must be the final Parameter installed by DDP, not its meta
+        predecessor. Torch AdamW uses a scalar tensor ``step``; fused Adam uses the
+        group counter supplied to :meth:`activate_received_state`. Missing moments
+        are accepted provisionally and require explicit zero-update activation.
+        """
+        if not self._deferred_state_allocation:
+            raise RuntimeError("State adoption requires an inactive deferred optimizer.")
+        if model_param not in self.model_param_group_index_map:
+            raise ValueError("Parameter is not owned by this optimizer rank.")
+        if model_param in self._received_shards:
+            raise ValueError("Parameter shard has already been bound.")
+        owned_range = self._get_model_param_range_map(model_param)["param"]
+        if (exp_avg is None) != (exp_avg_sq is None):
+            raise ValueError("Both Adam moments must be supplied together.")
+        payloads = [master] if exp_avg is None else [master, exp_avg, exp_avg_sq]
+        for tensor in payloads:
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.dtype != torch.float32
+                or tensor.device != model_param.device
+                or tensor.shape != (owned_range.size,)
+                or not tensor.is_contiguous()
+                or tensor.requires_grad
+            ):
+                raise ValueError("Received state must be contiguous owned FP32 CUDA storage.")
+        intervals = [
+            (tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size())
+            for tensor in payloads
+        ]
+        for index, (start, end) in enumerate(intervals):
+            if any(
+                start < other_end and other_start < end
+                for other_start, other_end in intervals[:index]
+            ):
+                raise ValueError("Master and moment storage must not overlap.")
+        torch_adam = isinstance(self.optimizer, (torch.optim.Adam, torch.optim.AdamW))
+        if exp_avg is None:
+            if step is not None:
+                raise ValueError("Lazy Adam state must not contain a step.")
+        elif torch_adam:
+            if (
+                not isinstance(step, torch.Tensor)
+                or step.ndim != 0
+                or step.device.type != "cpu"
+                or not step.is_floating_point()
+                or step.requires_grad
+                or not torch.isfinite(step).item()
+                or step.item() < 0
+                or step.item() != int(step.item())
+            ):
+                raise ValueError("Non-capturable torch Adam requires its native CPU scalar step.")
+        elif step is not None:
+            raise ValueError("Fused Adam step belongs to the native parameter group.")
+
+        group_index, group_order = self.model_param_group_index_map[model_param]
+        shard_model_param = model_param.detach().view(-1)[owned_range.start : owned_range.end]
+        for tensor in (shard_model_param, master):
+            tensor_parallel.copy_tensor_model_parallel_attributes(tensor, model_param)
+            tensor_parallel.copy_gtp_attributes(tensor, model_param)
+            copy_optimizer_param_metadata(tensor, model_param)
+            tensor.gtp_pad_zeros = tensor_parallel.gtp_local_pad_zero_count(
+                model_param, owned_range.start, owned_range.end
+            )
+        self.shard_float16_groups[group_index][group_order] = shard_model_param
+        self.shard_fp32_from_float16_groups[group_index][group_order] = master
+        model_param.main_param = master
+        model_param.main_param_sharded = True
+        if exp_avg is not None:
+            state = {"exp_avg": exp_avg, "exp_avg_sq": exp_avg_sq}
+            if torch_adam:
+                state["step"] = step
+            self.optimizer.state[master] = state
+        self._received_storage_intervals.extend(
+            (model_param.device.index, start, end) for start, end in intervals
+        )
+        self._received_shards.add(model_param)
+
+    def activate_received_state(self, control_state):
+        """Validate coverage and restore native control state without loading payloads.
+
+        ``control_state`` has the native ``state_dict`` control shape and an explicit
+        boolean ``state_initialized``. False denotes genuinely lazy zero-update Adam
+        state. DDP gradients and buckets must already be activated. Native group
+        identity/order is preserved; only control values are copied.
+        """
+        if not self._deferred_state_allocation:
+            raise RuntimeError("Deferred optimizer has already been activated.")
+        if self._received_shards != set(self.model_param_group_index_map):
+            raise ValueError("Not all locally owned optimizer shards have been received.")
+        intervals = sorted(self._received_storage_intervals)
+        for (device, _, end), (next_device, next_start, _) in zip(intervals, intervals[1:]):
+            if device == next_device and next_start < end:
+                raise ValueError("Received optimizer shards must not overlap across parameters.")
+        initialized = control_state["state_initialized"]
+        if not isinstance(initialized, bool):
+            raise ValueError("state_initialized must explicitly describe lazy Adam state.")
+        saved_groups = control_state["optimizer"]["param_groups"]
+        if len(saved_groups) != len(self.optimizer.param_groups):
+            raise ValueError("Optimizer group count changed.")
+        torch_adam = isinstance(self.optimizer, (torch.optim.Adam, torch.optim.AdamW))
+        for group, saved in zip(self.optimizer.param_groups, saved_groups):
+            if "params" in saved or any(
+                group.get(key) != saved.get(key) for key in param_group_identifier_keys
+            ):
+                raise ValueError("Optimizer group identity/order changed.")
+            if not initialized and saved.get("step", 0) not in (0, None):
+                raise ValueError("Lazy Adam state cannot restore a nonzero group step.")
+            if initialized and not torch_adam and not isinstance(saved.get("step"), int):
+                raise ValueError("Initialized fused Adam requires its native integer group step.")
+            for master in group["params"]:
+                if bool(self.optimizer.state.get(master)) != initialized:
+                    raise ValueError("Received moments disagree with initialized-state control.")
+                if initialized and torch_adam and "step" in saved:
+                    if self.optimizer.state[master]["step"].item() != saved["step"]:
+                        raise ValueError("Received parameter step disagrees with group control.")
+        for buffer in self.buffers:
+            if buffer.grad_data is None or len(buffer.buckets) != len(buffer.bucket_indices):
+                raise ValueError("Activate DDP gradients and buckets before optimizer state.")
+        if "grad_scaler" in control_state:
+            raise ValueError("The BF16 deferred fixture does not use a grad scaler.")
+        for group, saved in zip(self.optimizer.param_groups, saved_groups):
+            group.update(copy.deepcopy(saved))
+        self.per_model_bucket_groups = {
+            model_idx: partition_buckets(buffers)
+            for model_idx, buffers in self.per_model_buffers.items()
+        }
+        self._received_shards.clear()
+        self._received_storage_intervals.clear()
+        self._deferred_state_allocation = False
+
+    def prepare_grads(self) -> bool:
+        """Reject training until received optimizer state has been activated."""
+        if self._deferred_state_allocation:
+            raise RuntimeError("Activate received optimizer state before training.")
+        return super().prepare_grads()
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -3382,6 +3568,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Under the hood, either launch synchronous param all-gathers or get ready to launch
         asynchorous all-gathers that get overlapped with the next forward pass.
         """
+        if self._deferred_state_allocation:
+            raise RuntimeError("Activate received optimizer state before stepping.")
         update_successful = super().step_with_ready_grads()
 
         should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(

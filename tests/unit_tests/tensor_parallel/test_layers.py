@@ -9,6 +9,8 @@ from megatron.core.extensions.transformer_engine import te_general_gemm
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.tensor_parallel.layers import (
     ColumnParallelLinear,
+    RowParallelLinear,
+    VocabParallelEmbedding,
     _wgrad_gemm,
     copy_gtp_attributes,
     gtp_local_pad_zero_count,
@@ -16,6 +18,7 @@ from megatron.core.tensor_parallel.layers import (
     linear_with_grad_accumulation_and_async_allreduce,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
+from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -531,3 +534,47 @@ class TestWgradGemmAccumulate:
         once = out.clone()
         _wgrad_gemm(out, grad_output, total_input)
         torch.testing.assert_close(out, once, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layer_kind", ["embedding", "column", "row"])
+def test_parallel_layer_meta_allocation(layer_kind):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=16,
+            num_attention_heads=4,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            use_cpu_initialization=False,
+            init_model_with_meta_device=True,
+            perform_initialization=False,
+        )
+        initializer = mock.Mock(side_effect=AssertionError("meta weights must not initialize"))
+        with mock.patch(
+            "torch.cuda.current_device", side_effect=AssertionError("unexpected CUDA allocation")
+        ):
+            if layer_kind == "embedding":
+                layer = VocabParallelEmbedding(32, 16, config=config, init_method=initializer)
+            elif layer_kind == "column":
+                layer = ColumnParallelLinear(16, 32, config=config, init_method=initializer)
+            else:
+                layer = RowParallelLinear(
+                    16,
+                    32,
+                    config=config,
+                    init_method=initializer,
+                    bias=True,
+                    input_is_parallel=True,
+                    skip_bias_add=False,
+                )
+        assert all(param.is_meta for param in layer.parameters())
+        assert layer.weight.dtype == torch.bfloat16
+        assert layer.weight.tensor_model_parallel
+        assert layer.weight.partition_dim == (1 if layer_kind == "row" else 0)
+        assert layer.weight.partition_stride == 1
+        if layer_kind != "embedding":
+            assert layer.bias.is_meta
+        initializer.assert_not_called()
+    finally:
+        Utils.destroy_model_parallel()

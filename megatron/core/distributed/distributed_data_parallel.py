@@ -54,7 +54,7 @@ class _BucketParamReadyCallback:
             return
 
         ddp = self._ddp()
-        if ddp is None:
+        if ddp is None or ddp._retired:
             # Weakref is dead: the DDP object was garbage-collected while this callback lived on
             # (it is stored on the parameters, which outlive the wrapper). Its buffers are gone.
             return
@@ -103,6 +103,7 @@ class DistributedDataParallel(_BaseDataParallel):
         full_param_layout: Optional FullParamLayout providing pre-computed layouts for all
             dtype groups. When provided, each buffer uses the corresponding PerBufferParamLayout
             instead of computing a default one.
+        defer_allocation: Build layout metadata only; bind final BF16 storage and activate later.
 
     """
 
@@ -114,6 +115,7 @@ class DistributedDataParallel(_BaseDataParallel):
         disable_bucketing: bool = False,
         pg_collection: Optional[ProcessGroupCollection] = None,
         full_param_layout: Optional[FullParamLayout] = None,
+        defer_allocation: bool = False,
     ):
         super().__init__(config=config, module=module)
         if has_config_logger_enabled(config):
@@ -137,6 +139,23 @@ class DistributedDataParallel(_BaseDataParallel):
             ddp_config.bucket_size = None
 
         self.ddp_config = ddp_config
+        self.defer_allocation = defer_allocation
+        self._retired = False
+        self._deferred_buffers_active = False
+        self._disable_bucketing = disable_bucketing
+        if defer_allocation and (
+            not ddp_config.use_distributed_optimizer
+            or ddp_config.overlap_grad_reduce
+            or ddp_config.overlap_param_gather
+            or ddp_config.num_distributed_optimizer_instances != 1
+            or ddp_config.delay_wgrad_compute
+            or config.context_parallel_size != 1
+            or config.expert_model_parallel_size != 1
+            or config.sequence_parallel
+            or config.gtp_weight_remat_size != 1
+            or config.expert_gtp_weight_remat_size != 1
+        ):
+            raise ValueError("Deferred DDP requires non-overlapped dense distributed optimizer")
         log_single_rank(
             logger,
             logging.INFO,
@@ -193,6 +212,16 @@ class DistributedDataParallel(_BaseDataParallel):
             param.grad_added_to_main_grad = False
             param_to_name[param] = name
             all_params.append(param)
+
+        if defer_allocation and any(
+            not param.requires_grad
+            or not param.is_meta
+            or param.dtype != torch.bfloat16
+            or not getattr(param, "allreduce", True)
+            or getattr(param, "is_managed_by_layer_wise_optimizer", False)
+            for param in self.module.parameters()
+        ):
+            raise ValueError("Deferred DDP supports only trainable dense meta BF16 parameters")
 
         # Group parameters by (param_dtype, grad_dtype, is_expert_parallel).
         buffer_groups = group_params_for_buffers(all_params, self.ddp_config.grad_reduce_in_fp32)
@@ -298,6 +327,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # Allocate buffers for each group.
         self.buffers = []
         self.expert_parallel_buffers = []
+        self.buffers_by_key = {}
         pg_collection = ProcessGroupCollection(
             tp=self.tp_group,
             dp_cp=self.dp_cp_group,
@@ -352,12 +382,92 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.ddp_config.nccl_ub,
                 pg_collection,
                 param_layout=param_layout,
+                defer_allocation=defer_allocation,
             )
+            self.buffers_by_key[buffer_key] = buffer
             if buffer_key.is_expert_parallel:
                 self.expert_parallel_buffers.append(buffer)
             else:
                 self.buffers.append(buffer)
 
+        self.bucket_groups = []
+        self.expert_parallel_bucket_groups = []
+        self.grad_accs = []
+        self.backward_hook_handles = []
+        self.remove_forward_pre_hook_handles = {}
+        self.use_forward_hook = False
+        self.overlap_param_gather_with_optimizer_step = False
+        if not defer_allocation:
+            self._activate_buffer_hooks()
+
+    def retire_for_redistribution(self) -> None:
+        """Remove training hooks at a caller-drained boundary without freeing payloads.
+
+        The caller must finish and synchronize all work first. Parameter and gradient
+        storage remains owned here until the transfer schedule releases its final consumers.
+        """
+        self._check_not_retired()
+        if self.ddp_config.delay_wgrad_compute or any(
+            getattr(param, "is_gtp_weight_remat", False) for param in self.params_with_grad
+        ):
+            raise RuntimeError("Retirement does not support externally managed backward hooks")
+        if self.remove_forward_pre_hook_handles:
+            self.disable_forward_pre_hook(param_sync=False)
+        for handle in self.backward_hook_handles:
+            handle.remove()
+        self.backward_hook_handles.clear()
+        self.grad_accs.clear()
+        for param in self.params_with_grad:
+            if hasattr(param, PARAM_READY_CALLBACK_ATTR):
+                delattr(param, PARAM_READY_CALLBACK_ATTR)
+        self._retired = True
+
+    def _check_not_retired(self) -> None:
+        """Reject reuse of an inert source wrapper."""
+        if self._retired:
+            raise RuntimeError("DDP was retired for redistribution")
+
+    def forward(self, *inputs, **kwargs):
+        """Run the wrapped model only after deferred gradients and hooks are active."""
+        self._check_not_retired()
+        if self.defer_allocation and not self._deferred_buffers_active:
+            raise RuntimeError("Deferred DDP must be activated before forward")
+        return super().forward(*inputs, **kwargs)
+
+    def bind_param_buffer(self, buffer_key, param_data: torch.Tensor) -> None:
+        """Bind one final buffer and replace every registered alias of its meta parameters."""
+        self._check_not_retired()
+        if not self.defer_allocation or self._deferred_buffers_active:
+            raise RuntimeError("Parameter binding requires inactive deferred DDP")
+        buffer = self.buffers_by_key[buffer_key]
+        replacements = buffer.bind_param_storage(param_data)
+        for module in self.module.modules():
+            for name, param in module._parameters.items():
+                if param in replacements:
+                    module._parameters[name] = replacements[param]
+        self.params_with_grad = [replacements.get(param, param) for param in self.params_with_grad]
+
+    def activate_deferred_buffers(self) -> None:
+        """Activate gradients and hooks after all parameter payload transfers have completed.
+
+        Callers must synchronize completed transfers before this call. Optimizer maps must
+        use the final parameters installed by bind_param_buffer, never the meta objects.
+        """
+        self._check_not_retired()
+        if not self.defer_allocation or self._deferred_buffers_active:
+            raise RuntimeError("Deferred DDP activates exactly once")
+        if any(buffer.param_data is None for buffer in self.buffers_by_key.values()):
+            raise RuntimeError("All parameter buffers must be bound before activation")
+        for buffer in self.buffers_by_key.values():
+            buffer.allocate_grad_storage()
+        self._activate_buffer_hooks()
+        self._deferred_buffers_active = True
+        # This flag controls construction only, not the restored model's execution.
+        self.config.init_model_with_meta_device = False
+
+    def _activate_buffer_hooks(self) -> None:
+        """Build native bucket groups and register hooks on the final parameter objects."""
+        disable_bucketing = self._disable_bucketing
         # In some scenarios, we want to put buckets from different buffers into a group so that
         # their communication can be aggregated. For example, when there are both fp8 buffers
         # and bf16 buffers in the model and vpp is enabled, each model chunk will have an fp8
@@ -498,7 +608,9 @@ class DistributedDataParallel(_BaseDataParallel):
                             grad_acc, self._make_backward_post_hook(param)
                         )
                     else:
-                        grad_acc.register_hook(self._make_backward_post_hook(param))
+                        self.backward_hook_handles.append(
+                            grad_acc.register_hook(self._make_backward_post_hook(param))
+                        )
                         self.grad_accs.append(grad_acc)
 
         # Note: overlap_param_gather covers both the distributed optimizer and the
@@ -514,6 +626,7 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
         """
+        self._check_not_retired()
         assert self.use_forward_hook
         assert len(self.remove_forward_pre_hook_handles) == 0
         # Register forward pre-hook for all sub-modules.
@@ -573,6 +686,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # by start_param_sync calls in core/pipeline_parallelism/schedules.py.
         # If overlapping param all-gather with optimizer step, then all-gather has
         # already been dispatched in optimizer step.
+        self._check_not_retired()
         skip_next_bucket_dispatch = (
             self.ddp_config.align_param_gather or self.overlap_param_gather_with_optimizer_step
         )
@@ -586,6 +700,7 @@ class DistributedDataParallel(_BaseDataParallel):
         """
 
         def hook(*unused):
+            self._check_not_retired()
             if is_graph_capturing():
                 return
 
@@ -637,6 +752,7 @@ class DistributedDataParallel(_BaseDataParallel):
         ``DistributedOptimizer`` pair) can sync only their own buckets without
         losing the post-processing that follows the collective.
         """
+        self._check_not_retired()
         bucket_group.start_param_sync(force_sync=force_sync)
 
         if self.ddp_config.overlap_param_gather:
@@ -657,6 +773,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 other settings.
             force_dispatch (bool, optional): force dispatch regardless of other settings.
         """
+        self._check_not_retired()
         if not force_sync:
             # If overlapping param AG with optimizer step, AG should not be dispatched again
             # in forward_backward_step.
@@ -689,6 +806,7 @@ class DistributedDataParallel(_BaseDataParallel):
         calls. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        self._check_not_retired()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.start_grad_sync()
 
@@ -702,6 +820,7 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        self._check_not_retired()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
@@ -735,6 +854,7 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         Syncs parameters across all DP ranks.
         """
+        self._check_not_retired()
         for param in self.module.parameters():
             is_expert_parallel = not getattr(param, 'allreduce', True)
 

@@ -1083,6 +1083,7 @@ class _ParamAndGradBuffer:
         param_indices: The index of each param among the params with same dtype, if a param is fp8,
             use its "fake" high precision dtype to determine which params have same dtype with it.
             These indices are needed when loading a non-native-fp8 checkpoint in native-fp8 mode.
+        defer_allocation: Record native layout without allocating parameters or gradients.
     """
 
     def __init__(
@@ -1099,6 +1100,7 @@ class _ParamAndGradBuffer:
         nccl_ub: bool,
         pg_collection: Optional[ProcessGroupCollection] = None,
         param_layout: Optional['PerBufferParamLayout'] = None,
+        defer_allocation: bool = False,
     ):
 
         if pg_collection is None:
@@ -1155,6 +1157,8 @@ class _ParamAndGradBuffer:
         self.bucket_indices = param_layout.bucket_indices
         self.num_optimizer_shards = param_layout.num_optimizer_shards
         per_bucket_numel_unpadded = param_layout.per_bucket_numel_unpadded
+        self.per_bucket_numel_unpadded = per_bucket_numel_unpadded
+        self.defer_allocation = defer_allocation
 
         # Check if this buffer contains NVFP4 params.
         #
@@ -1217,6 +1221,24 @@ class _ParamAndGradBuffer:
                 "Gradient-buffer offload is incompatible with MXFP8 parameters because "
                 "parameter and gradient data share storage."
             )
+
+        if defer_allocation:
+            if (
+                not ddp_config.use_distributed_optimizer
+                or param_dtype != torch.bfloat16
+                or nccl_ub
+                or ddp_config.grad_buffer_offload
+                or ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                or ddp_config.fp8_param_gather
+                or ddp_config.fp4_param_gather
+                or ddp_config.param_name_patterns_for_fp32_local_accumulation
+                or any(type(p) is not torch.nn.Parameter or not p.is_meta for p in self.params)
+            ):
+                raise ValueError("Deferred buffers require plain meta BF16 distributed parameters")
+            self.grad_data_size = 0
+            self.param_data_size = 0
+            self.param_data_cpu = None
+            return
 
         if self.nccl_ub:
             # If nccl_ub is True, use nccl_allocator to allocate memory for param_data/grad_data.
@@ -1539,6 +1561,65 @@ class _ParamAndGradBuffer:
                 for param in bucket.params_list:
                     log_strs.append(f"\t{param_to_name[param]} ({param.main_grad.dtype=})")
             logger.info("\n".join(log_strs))
+
+    def bind_param_storage(self, param_data: torch.Tensor) -> dict:
+        """Adopt final CUDA storage and return the meta-to-final parameter mapping.
+
+        The caller must replace module aliases before constructing an optimizer. Payload
+        transfer must finish before activation; this method does not initialize values.
+        """
+        if not self.defer_allocation or self.param_data is not None:
+            raise RuntimeError("Parameter storage can only be bound once on a deferred buffer")
+        if (
+            param_data.dtype != self.param_dtype
+            or not param_data.is_cuda
+            or param_data.device.index != torch.cuda.current_device()
+            or param_data.ndim != 1
+            or not param_data.is_contiguous()
+            or param_data.numel() != self.numel
+            or param_data.requires_grad
+        ):
+            raise ValueError("Expected an exactly sized contiguous final CUDA parameter buffer")
+        replacements = {}
+        for param in self.params:
+            start, end, _ = self.param_index_map[param]
+            final_param = torch.nn.Parameter(
+                param_data[start:end].view(param.shape), requires_grad=param.requires_grad
+            )
+            final_param.__dict__.update(param.__dict__)
+            replacements[param] = final_param
+        self.param_data = param_data
+        self.params = [replacements[param] for param in self.params]
+        final_indices = {
+            replacements[param]: value for param, value in self.param_index_map.items()
+        }
+        self.param_index_map.clear()
+        self.param_index_map.update(final_indices)
+        return replacements
+
+    def allocate_grad_storage(self) -> None:
+        """Allocate final gradients and native bucket views after parameter binding."""
+        if not self.defer_allocation or self.param_data is None or self.grad_data is not None:
+            raise RuntimeError("Deferred gradients require bound parameters and activate only once")
+        self.grad_data = torch.zeros(
+            self.numel, dtype=self.grad_dtype, device=self.param_data.device
+        )
+        bucket_params = [[] for _ in self.bucket_indices]
+        for param in reversed(self.params):
+            start, _, bucket_id = self.param_index_map[param]
+            param.main_grad = self._get(param.shape, start, buffer_type=BufferType.GRAD)
+            bucket_params[bucket_id].append(param)
+        for bucket_id, (start, end) in enumerate(self.bucket_indices):
+            self.buckets.append(
+                self._new_bucket(
+                    bucket_params=bucket_params[bucket_id],
+                    start_index=start,
+                    end_index=end,
+                    numel_unpadded=self.per_bucket_numel_unpadded[bucket_id],
+                    bucket_id=bucket_id,
+                    bucket_params_with_extra_main_grads=[],
+                )
+            )
 
     def _compute_nvfp4_packed_layout(self, params_with_names):
         """Derive packed NVFP4 index map and bucket indices from the primary layout.
